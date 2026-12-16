@@ -1,0 +1,827 @@
+use crate::{
+    Error, Result,
+    channel::{read_frame, write_frame},
+    config::{Host, Paths, Platform},
+    log::{Logs, Mode, Sink},
+    now, random,
+    rx::{Encoding, Query, Ring, Wait},
+    ssh::{Channel, Pool},
+    valid_id,
+};
+use com_forward_protocol::{Code, Fault, Frame, Message, Sequence, Settings};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    time::{Instant, sleep_until, timeout_at},
+};
+use tokio_util::sync::CancellationToken;
+
+pub const BUDGET: Duration = Duration::from_secs(50);
+#[derive(Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Parity {
+    #[default]
+    None,
+    Odd,
+    Even,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Open {
+    #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"))]
+    pub host: String,
+    #[schemars(length(min = 1, max = 255))]
+    pub port: String,
+    #[schemars(range(min = 1, max = 4294967295u64))]
+    pub baud_rate: Option<u32>,
+    #[schemars(range(min = 5, max = 8))]
+    pub data_bits: Option<u8>,
+    pub parity: Option<Parity>,
+    #[schemars(range(min = 1, max = 2))]
+    pub stop_bits: Option<u8>,
+    #[schemars(range(min = 1, max = 4294967295u64))]
+    pub idle_timeout_min: Option<u32>,
+    pub log_mode: Option<Mode>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum Ending {
+    None,
+    Cr,
+    Lf,
+    Crlf,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Write {
+    #[schemars(regex(pattern = r"^s_[0-9a-f]{32}$"))]
+    pub session_id: String,
+    data: String,
+    encoding: Option<Encoding>,
+    line_ending: Option<Ending>,
+    wait: Option<Wait>,
+}
+impl Write {
+    fn bytes(self, settings: &Settings, deadline: Instant) -> Result<(Vec<u8>, Option<Query>)> {
+        let encoding = self.encoding.unwrap_or_default();
+        let mut data = encoding.decode(&self.data, "data")?;
+        let query = self.wait.map(|w| w.query(Some(encoding))).transpose()?;
+        data.extend_from_slice(match self.line_ending.unwrap_or(Ending::None) {
+            Ending::None => b"",
+            Ending::Cr => b"\r",
+            Ending::Lf => b"\n",
+            Ending::Crlf => b"\r\n",
+        });
+        if data.is_empty() {
+            return Err(Error::field("data"));
+        }
+        let bits = 1 + settings.bits + u8::from(settings.parity != 0) + settings.stop;
+        let estimate = (data.len() as u64 * bits as u64 * 1000).div_ceil(settings.baud as u64);
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        if data.len() > 65536 || estimate > remaining {
+            return Err(
+                Error::new("WRITE_TOO_LARGE", "写入字节数或估算时间超过限制").with(
+                    json!({"bytes":data.len(),"estimated_ms":estimate,"remaining_ms":remaining}),
+                ),
+            );
+        }
+        Ok((data, query))
+    }
+}
+fn protocol() -> Error {
+    Error::stage("PROTOCOL_ERROR", "channel", "Worker 帧格式或顺序异常")
+}
+fn heartbeat_timeout() -> Error {
+    Error::stage("HEARTBEAT_TIMEOUT", "channel", "Worker 未响应心跳")
+}
+fn fault(f: Fault, port: &str) -> Error {
+    let (code, message) = match f.code {
+        Code::PortBusy => ("PORT_BUSY", "端口已被其他程序占用"),
+        Code::PortNotFound => ("PORT_NOT_FOUND", "端口不存在"),
+        Code::PermissionDenied if f.os_code == Some(5) => (
+            "PERMISSION_DENIED",
+            "端口可能已被其他程序占用，或当前用户无访问权限",
+        ),
+        Code::PermissionDenied => ("PERMISSION_DENIED", "当前用户无访问权限"),
+        Code::SerialFailed => ("SERIAL_FAILED", "串口读写失败"),
+        Code::HeartbeatTimeout => ("HEARTBEAT_TIMEOUT", "Worker 心跳超时"),
+        Code::ProtocolError => return protocol(),
+        Code::ResourceLimit => ("RESOURCE_LIMIT", "Worker 资源不足"),
+    };
+    let mut e = Error::stage(code, "channel", message);
+    if !port.is_empty() {
+        e.details["port"] = json!(port)
+    }
+    if let Some(os) = f.os_code {
+        e.details["os_code"] = json!(os)
+    }
+    if f.code == Code::PortBusy {
+        e.details["owner"] = json!("external")
+    }
+    if f.code == Code::ResourceLimit {
+        e.details["resource"] = json!("worker")
+    }
+    if f.accepted > 0 {
+        e.details["accepted_bytes"] = json!(f.accepted)
+    }
+    e
+}
+fn request(seq: &mut Sequence, message: Message) -> Result<Frame> {
+    let frame = Frame {
+        id: seq.next_id().map_err(|_| protocol())?,
+        message,
+    };
+    seq.request(&frame).map_err(|_| protocol())?;
+    Ok(frame)
+}
+async fn receive(input: &mut tokio::process::ChildStdout) -> Result<Option<Frame>> {
+    read_frame(input).await.map_err(|_| protocol())
+}
+async fn first(
+    channel: &mut Channel,
+    message: Message,
+    port: &str,
+    deadline: Instant,
+) -> Result<(Sequence, Message)> {
+    let mut seq = Sequence::default();
+    let frame = request(&mut seq, message)?;
+    let io = async {
+        write_frame(channel.child.input.as_mut().unwrap(), &frame)
+            .await
+            .map_err(|_| channel.failure())?;
+        let frame = receive(channel.child.output.as_mut().unwrap())
+            .await?
+            .ok_or_else(|| channel.failure())?;
+        seq.response(&frame).map_err(|_| protocol())?;
+        if let Message::Fault(f) = frame.message {
+            return Err(fault(f, port));
+        }
+        Ok((seq, frame.message))
+    };
+    timeout_at(deadline, io)
+        .await
+        .map_err(|_| Error::timeout("channel"))?
+}
+async fn end(channel: &mut Channel, deadline: Instant) -> Result<()> {
+    channel.child.input.take();
+    if timeout_at(deadline, receive(channel.child.output.as_mut().unwrap()))
+        .await
+        .map_err(|_| Error::timeout("channel"))??
+        .is_some()
+    {
+        return Err(protocol());
+    }
+    channel.child.finish(deadline).await.map_err(|mut e| {
+        e.code = "WORKER_EXITED";
+        e.details["stage"] = json!("channel");
+        e
+    })
+}
+type Key = (String, String);
+#[derive(Default)]
+struct Index {
+    sessions: HashMap<String, Arc<Session>>,
+    ports: HashMap<Key, String>,
+}
+pub struct Registry {
+    pub paths: Paths,
+    pub pool: Pool,
+    logs: Arc<Logs>,
+    index: Mutex<Index>,
+    pub stopping: CancellationToken,
+    pub started: String,
+}
+struct Reservation {
+    registry: Arc<Registry>,
+    key: Key,
+    id: String,
+}
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        let mut index = self.registry.index.lock().unwrap();
+        if index.ports.get(&self.key) == Some(&self.id) {
+            index.ports.remove(&self.key);
+        }
+    }
+}
+impl Registry {
+    pub fn new(paths: Paths, pool: Pool, logs: Logs) -> Arc<Self> {
+        Arc::new(Self {
+            paths,
+            pool,
+            logs: Arc::new(logs),
+            index: Mutex::default(),
+            stopping: CancellationToken::new(),
+            started: now(),
+        })
+    }
+    async fn host(&self, name: &str) -> Result<Host> {
+        if !crate::config::alias(name) {
+            return Err(Error::field("host"));
+        }
+        self.paths
+            .hosts()
+            .await?
+            .remove(name)
+            .ok_or_else(|| Error::new("HOST_UNKNOWN", "主机未登记").with(json!({"host":name})))
+    }
+    pub async fn list(&self, name: String, deadline: Instant) -> Result<Value> {
+        let host = self.host(&name).await?;
+        let mut channel = self.pool.open(&name, &host, deadline).await?;
+        let (_, Message::Ports(ports)) = first(&mut channel, Message::List, "", deadline).await?
+        else {
+            return Err(protocol());
+        };
+        end(&mut channel, deadline).await?;
+        let mut result = std::collections::BTreeMap::new();
+        for p in ports {
+            let port = host.platform.port(&p.port).map_err(|_| protocol())?;
+            let busy = self
+                .index
+                .lock()
+                .unwrap()
+                .ports
+                .contains_key(&(name.clone(), port.clone()));
+            let description = (!p.description.is_empty()).then_some(p.description);
+            result.insert(
+                port.clone(),
+                json!({"port":port,"description":description,"busy":busy}),
+            );
+        }
+        Ok(json!({"ports":result.into_values().collect::<Vec<_>>()}))
+    }
+    fn reserve(self: &Arc<Self>, key: Key) -> Result<Reservation> {
+        let mut index = self.index.lock().unwrap();
+        if let Some(id) = index.ports.get(&key) {
+            let details = if let Some(session) = index.sessions.get(id) {
+                json!({"owner":"service","session_id":id,"last_call_at":session.core.lock().unwrap().last_call})
+            } else {
+                json!({"owner":"opening"})
+            };
+            return Err(Error::new("PORT_BUSY", "该端口已被预占或打开").with(details));
+        }
+        let id = loop {
+            let id = format!("s_{}", random::<16>());
+            if !index.sessions.contains_key(&id) && !index.ports.values().any(|v| v == &id) {
+                break id;
+            }
+        };
+        index.ports.insert(key.clone(), id.clone());
+        Ok(Reservation {
+            registry: self.clone(),
+            key,
+            id,
+        })
+    }
+    pub async fn open(self: &Arc<Self>, args: Open, deadline: Instant) -> Result<Value> {
+        let host = self.host(&args.host).await?;
+        let port = host.platform.port(&args.port)?;
+        let parity = args.parity.unwrap_or_default();
+        let settings = Settings {
+            port: port.clone(),
+            baud: args.baud_rate.unwrap_or(115200),
+            bits: args.data_bits.unwrap_or(8),
+            parity: match parity {
+                Parity::None => 0,
+                Parity::Odd => 1,
+                Parity::Even => 2,
+            },
+            stop: args.stop_bits.unwrap_or(1),
+        };
+        if settings.baud == 0 {
+            return Err(Error::field("baud_rate"));
+        }
+        if !(5..=8).contains(&settings.bits) {
+            return Err(Error::field("data_bits"));
+        }
+        if !(1..=2).contains(&settings.stop)
+            || host.platform == Platform::Windows && settings.bits == 5 && settings.stop == 2
+        {
+            return Err(Error::field("stop_bits"));
+        }
+        let idle = Duration::from_secs(args.idle_timeout_min.unwrap_or(30) as u64 * 60);
+        if idle.is_zero() || Instant::now().checked_add(idle).is_none() {
+            return Err(Error::field("idle_timeout_min"));
+        }
+        let reservation = self.reserve((args.host.clone(), port.clone()))?;
+        let id = reservation.id.clone();
+        let mut channel = self.pool.open(&args.host, &host, deadline).await?;
+        let mode = args.log_mode.unwrap_or_default();
+        let metadata = json!({
+            "host":args.host,"port":port,"session_id":id,"baud_rate":settings.baud,
+            "data_bits":settings.bits,"parity":parity,"stop_bits":settings.stop,"log_mode":mode
+        });
+        let log = self.logs.begin(metadata, mode).await?;
+        let seq = match first(
+            &mut channel,
+            Message::Open(settings.clone()),
+            &port,
+            deadline,
+        )
+        .await
+        {
+            Ok((seq, Message::Opened)) => seq,
+            result => {
+                let mut e = result.err().unwrap_or_else(protocol);
+                channel.child.kill().await;
+                if let Some(log) = log
+                    && let Err(cleanup) = log.finish(e.clone(), false).await
+                {
+                    e.details["cleanup"] = json!(cleanup)
+                }
+                return Err(e);
+            }
+        };
+        let path = log.as_ref().map(|l| l.path.clone());
+        let (commands, rx) = mpsc::channel(1);
+        let opened = now();
+        let s = Arc::new(Session {
+            id: id.clone(),
+            host: args.host,
+            settings,
+            opened: opened.clone(),
+            path: path.clone(),
+            idle,
+            registry: Arc::downgrade(self),
+            commands,
+            operation: Arc::new(Semaphore::new(1)),
+            core: Mutex::new(Core {
+                ring: Ring::new(1 << 20),
+                last_call: opened,
+                active: Instant::now(),
+                reason: None,
+                closing: false,
+            }),
+            changed: watch::channel(()).0,
+            closed: watch::channel(None).0,
+            release: watch::channel(None).0,
+            stop: CancellationToken::new(),
+        });
+        {
+            let mut index = self.index.lock().unwrap();
+            if self.stopping.is_cancelled() {
+                return Err(Error::stage("SERVICE_STOPPING", "open", "服务正在停止"));
+            }
+            index.sessions.insert(id.clone(), s.clone());
+        }
+        tokio::spawn(s.clone().drive(channel, seq, rx, reservation, log));
+        tokio::spawn(s.idle());
+        Ok(json!({"session_id":id,"log_path":path}))
+    }
+    pub fn get(&self, id: &str) -> Result<Arc<Session>> {
+        if !valid_id(id, "s_") {
+            return Err(Error::field("session_id"));
+        }
+        self.index
+            .lock()
+            .unwrap()
+            .sessions
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::new("SESSION_NOT_FOUND", "会话不存在"))
+    }
+    pub fn sessions(&self) -> Vec<Value> {
+        let mut all: Vec<_> = self
+            .index
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .cloned()
+            .collect();
+        all.sort_by(|a, b| (&a.opened, &a.id).cmp(&(&b.opened, &b.id)));
+        all.iter().map(|s| s.snapshot()).collect()
+    }
+    pub async fn shutdown(&self) -> Result<()> {
+        self.stopping.cancel();
+        let all: Vec<_> = self
+            .index
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .cloned()
+            .collect();
+        let mut joins = tokio::task::JoinSet::new();
+        for s in all {
+            joins.spawn(async move { s.close(true, "SERVICE_STOPPING").await });
+        }
+        let mut result = Ok(());
+        while let Some(r) = joins.join_next().await {
+            if let Err(e) =
+                r.map_err(|_| Error::stage("INTERNAL_ERROR", "shutdown", "关闭任务异常"))?
+            {
+                result = Err(e)
+            }
+        }
+        self.pool.shutdown().await?;
+        result
+    }
+}
+struct Core {
+    ring: Ring,
+    last_call: String,
+    active: Instant,
+    reason: Option<Error>,
+    closing: bool,
+}
+impl Core {
+    fn touch(&mut self) {
+        self.last_call = now();
+        self.active = Instant::now()
+    }
+}
+pub struct Session {
+    id: String,
+    host: String,
+    settings: Settings,
+    opened: String,
+    path: Option<std::path::PathBuf>,
+    idle: Duration,
+    registry: Weak<Registry>,
+    core: Mutex<Core>,
+    operation: Arc<Semaphore>,
+    commands: mpsc::Sender<Pending>,
+    changed: watch::Sender<()>,
+    closed: watch::Sender<Option<Result<()>>>,
+    release: watch::Sender<Option<Result<()>>>,
+    stop: CancellationToken,
+}
+struct Pending {
+    data: Vec<u8>,
+    deadline: Instant,
+    permit: OwnedSemaphorePermit,
+    reply: oneshot::Sender<Result<Ack>>,
+    start: u64,
+    skipped: u64,
+    wait: bool,
+}
+struct Ack {
+    _permit: OwnedSemaphorePermit,
+    start: u64,
+    skipped: u64,
+    time: Instant,
+}
+fn busy() -> Error {
+    Error::new("SESSION_BUSY", "会话有操作正在执行")
+}
+fn closed(reason: &Error) -> Error {
+    Error::new("SESSION_CLOSED", "会话已断开").with(json!({"reason":reason}))
+}
+fn uncertain(id: &str, reason: &Error) -> Error {
+    let mut e = Error::new("WRITE_UNCERTAIN", "写入未确认，请勿自动重发")
+        .with(json!({"session_id":id,"reason":reason}));
+    if let Some(n) = reason.details.get("accepted_bytes") {
+        e.details["accepted_bytes"] = n.clone()
+    }
+    e
+}
+impl Session {
+    fn snapshot(&self) -> Value {
+        let c = self.core.lock().unwrap();
+        let mut v = json!({
+            "session_id":self.id,"host":self.host,"port":self.settings.port,
+            "state":if c.reason.is_some(){"closed"}else{"open"},
+            "opened_at":self.opened,"last_call_at":c.last_call,
+            "base_cursor":c.ring.base(),"read_cursor":c.ring.position,"end_cursor":c.ring.end,
+            "log_path":self.path
+        });
+        if let Some(reason) = &c.reason {
+            v["reason"] = json!(reason)
+        }
+        v
+    }
+    fn permit(&self) -> Result<OwnedSemaphorePermit> {
+        self.operation
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| busy())
+    }
+    pub async fn read(&self, cursor: Option<u64>, args: Wait, start: Instant) -> Result<Value> {
+        let query = args.query(None)?;
+        let _permit = self.permit()?;
+        let r = {
+            let mut c = self.core.lock().unwrap();
+            if c.closing {
+                return Err(busy());
+            }
+            let r = cursor.unwrap_or(c.ring.position);
+            if r > c.ring.end {
+                return Err(Error::field("cursor"));
+            }
+            c.touch();
+            r
+        };
+        Ok(self.wait(r, None, start + query.timeout, query).await)
+    }
+    async fn wait(&self, r: u64, skip: Option<u64>, deadline: Instant, mut query: Query) -> Value {
+        let mut changed = self.changed.subscribe();
+        loop {
+            let wake = {
+                let mut c = self.core.lock().unwrap();
+                let reason = c.reason.clone();
+                match c.ring.poll(&mut query, r, skip, deadline, reason.as_ref()) {
+                    Ok(value) => return value,
+                    Err(wake) => wake,
+                }
+            };
+            let _ = timeout_at(wake, changed.changed()).await;
+        }
+    }
+    pub async fn write(&self, args: Write, deadline: Instant) -> Result<Value> {
+        let (data, query) = args.bytes(&self.settings, deadline)?;
+        let count = data.len();
+        let permit = self.permit()?;
+        let (reply, response) = oneshot::channel();
+        {
+            let mut c = self.core.lock().unwrap();
+            if c.closing {
+                return Err(busy());
+            }
+            if let Some(e) = &c.reason {
+                return Err(closed(e));
+            }
+            self.commands
+                .try_send(Pending {
+                    data,
+                    deadline,
+                    permit,
+                    reply,
+                    start: 0,
+                    skipped: 0,
+                    wait: query.is_some(),
+                })
+                .map_err(|_| Error::stage("WORKER_EXITED", "channel", "写通道不可用"))?;
+            c.touch();
+        }
+        let ack = response
+            .await
+            .map_err(|_| uncertain(&self.id, &protocol()))??;
+        if let Some(query) = query {
+            Ok(self
+                .wait(
+                    ack.start,
+                    Some(ack.skipped),
+                    deadline.min(ack.time + query.timeout),
+                    query,
+                )
+                .await)
+        } else {
+            Ok(json!({"written_bytes":count}))
+        }
+    }
+    async fn idle(self: Arc<Self>) {
+        loop {
+            let when = {
+                let c = self.core.lock().unwrap();
+                if c.closing {
+                    return;
+                }
+                c.active + self.idle
+            };
+            tokio::select! {_=sleep_until(when)=>{},_=self.stop.cancelled()=>return}
+            let permit = self.operation.clone().acquire_owned().await.unwrap();
+            if self.core.lock().unwrap().active + self.idle <= Instant::now() {
+                self.begin_close("IDLE_TIMEOUT");
+                drop(permit);
+                return;
+            }
+        }
+    }
+    fn begin_close(self: &Arc<Self>, code: &'static str) {
+        let mut c = self.core.lock().unwrap();
+        if c.closing {
+            return;
+        }
+        c.closing = true;
+        c.reason.get_or_insert_with(|| {
+            Error::new(
+                code,
+                match code {
+                    "IDLE_TIMEOUT" => "会话空闲到期",
+                    "SERVICE_STOPPING" => "服务停止",
+                    _ => "用户关闭",
+                },
+            )
+        });
+        self.stop.cancel();
+        self.changed.send_replace(());
+        let session = self.clone();
+        tokio::spawn(async move {
+            let mut done = session.closed.subscribe();
+            let mut result = done
+                .wait_for(Option::is_some)
+                .await
+                .unwrap()
+                .clone()
+                .unwrap();
+            let _permit = session.operation.clone().acquire_owned().await.unwrap();
+            if let Some(registry) = session.registry.upgrade() {
+                registry.index.lock().unwrap().sessions.remove(&session.id);
+            }
+            if let Err(e) = &mut result {
+                e.details["released"] = json!(true)
+            }
+            session.release.send_replace(Some(result));
+        });
+    }
+    pub async fn close(self: &Arc<Self>, force: bool, code: &'static str) -> Result<Value> {
+        let permit = if force { None } else { Some(self.permit()?) };
+        if !force && self.core.lock().unwrap().closing {
+            return Err(busy());
+        }
+        self.begin_close(code);
+        drop(permit);
+        let mut done = self.release.subscribe();
+        done.wait_for(Option::is_some)
+            .await
+            .unwrap()
+            .clone()
+            .unwrap()?;
+        Ok(json!({"session_id":self.id,"state":"closed"}))
+    }
+}
+
+impl Session {
+    async fn drive(
+        self: Arc<Self>,
+        mut channel: Channel,
+        mut seq: Sequence,
+        mut commands: mpsc::Receiver<Pending>,
+        reservation: Reservation,
+        log: Option<Sink>,
+    ) {
+        let mut input = channel.child.input.take().unwrap();
+        let mut output = channel.child.output.take().unwrap();
+        let (frames, mut incoming) = mpsc::channel(8);
+        let (outgoing, mut requests) = mpsc::channel::<Frame>(4);
+        let reader = tokio::spawn(async move {
+            loop {
+                let frame = receive(&mut output).await;
+                let done = !matches!(frame, Ok(Some(_)));
+                if frames.send((Instant::now(), frame)).await.is_err() || done {
+                    break;
+                }
+            }
+        });
+        let writer = tokio::spawn(async move {
+            while let Some(frame) = requests.recv().await {
+                if write_frame(&mut input, &frame).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut pending: Option<Pending> = None;
+        let mut pings = std::collections::VecDeque::new();
+        let mut tick = Instant::now() + Duration::from_secs(10);
+        let mut closing = None;
+        let mut stopped = false;
+        let mut log_done = log.as_ref().map(|l| l.done.clone());
+        let mut ended = false;
+        let mut before_stop = None;
+        let io: Result<()> = async {
+            loop {
+                if self.stop.is_cancelled() {
+                    before_stop.get_or_insert(incoming.len());
+                }
+                if stopped && pending.is_none() && closing.is_none() {
+                    closing=Some(Instant::now()+BUDGET);
+                    outgoing.try_send(request(&mut seq,Message::Close)?).map_err(|_|channel.failure())?;
+                }
+                let ping_deadline=pings.front().map(|&(_,t)|t+Duration::from_secs(30));
+                let deadline=closing.or_else(||pending.as_ref().map(|p|p.deadline));
+                // 先结算截止前已读完的帧，持续 Rx 时仍按节拍发送心跳。
+                let buffered=!incoming.is_empty();
+                let (at, frame)=tokio::select!{
+                    biased;
+                    _ = sleep_until(deadline.unwrap_or(tick)), if !buffered && deadline.is_some() => {
+                        return Err(Error::timeout("channel"))
+                    }
+                    _ = self.stop.cancelled(), if !stopped && before_stop.unwrap_or(0)==0 => {
+                        stopped=true;
+                        let reason=self.core.lock().unwrap().reason.clone().unwrap();
+                        if pending.is_some() && reason.code!="SERVICE_STOPPING" {
+                            return Err(reason)
+                        }
+                        continue
+                    }
+                    _ = async {if let Some(rx)=&mut log_done{let _=rx.changed().await;}}, if log_done.is_some() => {
+                        return Err(log_done.as_ref().unwrap().borrow().clone().and_then(Result::err)
+                            .unwrap_or_else(||Error::stage("LOG_FAILED","write","日志任务已退出")))
+                    }
+                    _ = sleep_until(ping_deadline.unwrap_or(tick)), if !buffered && closing.is_none() && ping_deadline.is_some() => {
+                        return Err(heartbeat_timeout())
+                    }
+                    _ = sleep_until(tick), if closing.is_none() && pings.len()<3 => {
+                        let frame=request(&mut seq,Message::Ping)?;
+                        pings.push_back((frame.id,tick));
+                        tick+=Duration::from_secs(10);
+                        outgoing.try_send(frame).map_err(|_|channel.failure())?;
+                        continue
+                    }
+                    Some(mut p) = commands.recv(), if pending.is_none() && !self.stop.is_cancelled() => {
+                        if p.reply.is_closed(){continue}
+                        if Instant::now()>=p.deadline {
+                            let _=p.reply.send(Err(Error::timeout("channel")));
+                            continue
+                        }
+                        let frame=request(&mut seq,Message::Write(p.data.clone()))?;
+                        let core=self.core.lock().unwrap();
+                        p.start=core.ring.end;
+                        p.skipped=p.start-core.ring.position;
+                        if outgoing.try_send(frame).is_err(){
+                            let e=channel.failure();
+                            let _=p.reply.send(Err(e.clone()));
+                            return Err(e)
+                        }
+                        pending=Some(p);
+                        continue
+                    }
+                    item = incoming.recv() => item.ok_or_else(protocol)?,
+                    e = channel.disconnected() => return Err(e),
+                    _ = outgoing.closed() => return Err(channel.failure())
+                };
+                if let Some(count)=&mut before_stop{*count=count.saturating_sub(1)}
+                if deadline.is_some_and(|end|at>end){return Err(Error::timeout("channel"))}
+                if closing.is_none()&&ping_deadline.is_some_and(|end|at>end){return Err(heartbeat_timeout())}
+                let Some(frame)=frame? else{
+                    if !ended{return Err(channel.failure())}
+                    return Ok(())
+                };
+                seq.response(&frame).map_err(|_|protocol())?;
+                match frame.message{
+                    Message::Pong=>pings.retain(|(id,_)|*id!=frame.id),
+                    Message::Rx{ts,data}=>{
+                        self.core.lock().unwrap().ring.push(&data)?;
+                        self.changed.send_replace(());
+                        if let Some(log)=&log{log.append(false,ts,data)?}
+                    }
+                    Message::Written{ts,accepted}=>{
+                        let p=pending.take().ok_or_else(protocol)?;
+                        let ack=Ack{_permit:p.permit,start:p.start,skipped:p.skipped,time:at};
+                        if let Some(log)=&log&&let Err(mut e)=log.append(true,ts,p.data){
+                            e.details["written_bytes"]=json!(accepted);
+                            self.core.lock().unwrap().reason=Some(e.clone());
+                            let _=p.reply.send(if p.wait{Ok(ack)}else{Err(e.clone())});
+                            return Err(e)
+                        }
+                        let _=p.reply.send(Ok(ack));
+                    }
+                    Message::Fault(f)=>return Err(fault(f,&self.settings.port)),
+                    Message::Closed=>ended=true,
+                    _=>return Err(protocol())
+                }
+            }
+        }
+        .await;
+        commands.close();
+        let mut reason = io
+            .as_ref()
+            .err()
+            .cloned()
+            .or_else(|| self.core.lock().unwrap().reason.clone())
+            .unwrap_or_else(protocol);
+        self.core.lock().unwrap().reason = Some(reason.clone());
+        self.changed.send_replace(());
+        if let Some(p) = pending {
+            let _ = p.reply.send(Err(uncertain(&self.id, &reason)));
+        }
+        while let Ok(p) = commands.try_recv() {
+            let _ = p.reply.send(Err(closed(&reason)));
+        }
+        reader.abort();
+        writer.abort();
+        let _ = tokio::join!(reader, writer);
+        let mut result = if io.is_ok() {
+            channel.child.finish(closing.unwrap()).await
+        } else {
+            channel.child.kill().await;
+            if closing.is_some() { io } else { Ok(()) }
+        };
+        drop(channel);
+        drop(reservation);
+        if let Err(e) = &result {
+            reason = e.clone()
+        }
+        if let Some(log) = log
+            && let Err(mut e) = log.finish(reason.clone(), true).await
+        {
+            if reason.code != "LOG_FAILED" {
+                e.details["reason"] = json!(reason)
+            }
+            reason = e.clone();
+            result = Err(e);
+        }
+        self.core.lock().unwrap().reason = Some(reason);
+        self.closed.send_replace(Some(result));
+    }
+}

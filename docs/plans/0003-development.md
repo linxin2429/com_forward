@@ -8,7 +8,15 @@
 - [x] B 实现 Linux 与 Windows Worker。make check 通过协议、平台适配和独立进程 PTY 测试。W1、W2、W4 使用真实管道，W3 用临时 sysfs 和模拟 serialport 返回值。生产入口验证 Hello 和方向错误。Windows GNU 目标通过 Clippy 与构建，未运行 Windows API 或驱动测试。
 - [x] B1 独立构建探针，完成连续和分片双向管道校验及 3 项异常与调用参数测试。交叉构建 Windows x64 Worker 与探针并核对导入表。无获授权的隔离主机，cmd、Windows PowerShell 5.1 和驱动实测均未运行。详见 [验证记录](../0011-worker-validation.md)。
 
-本轮交付至 B1 探针，C～F 不在本轮范围。
+## 续开发（基线 8781a18）
+
+按 0002～0010 的接口和默认检查矩阵继续。共享服务在 Linux 运行，Worker 仍独立构建，测试只使用临时目录和受控替身。
+
+- [x] C 配置、凭据和登记事务，复用前台 OpenSSH 主连接，按摘要部署并逐通道握手。模拟并发、失败、取消和回收通过。隔离的 OpenSSH 9.6 管道试验通过，验证真实控制命令及 SFTP。只有 exit 成功、套接字消失且主进程已回收、无已识别错误时接受 -N 返回 255。
+- [x] D 会话预占、收发、确认、心跳、游标和日志。已验证分页、覆盖、断开、49 秒后确认、容量、轮转和中断恢复。
+- [x] E 认证 HTTP、七个 MCP 工具、管理 CLI、用户安装和停机。回环 HTTP 验证跨客户端共享、来源、输入边界和 JSON / SSE，临时目录验证安装布局。
+- [x] F 本地构建与打包。锁定依赖，构建双目标 Worker 和服务，生成清单、归档和 SHA-256，记录耗时和模拟负载。见 [服务与发布包验证](../0012-service-validation.md)。
+- [ ] F 外部验收。需要隔离的 systemd 用户环境、Secret Service、真实 Codex 配置及指定测试主机和设备。Windows 默认 shell、驱动与 COM4 均未验证。未启动真实用户服务。
 
 ## 风险与边界
 

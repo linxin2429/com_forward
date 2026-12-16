@@ -1,6 +1,6 @@
 # 0002 总体设计与开发索引
 
-Linux x64 用户运行一个常驻服务。受信任的本机客户端通过认证后，共享已登记的 SSH 主机和全部串口会话。远端只运行按需部署的 Windows x64 或 Linux x64 Worker。[初稿](0001-com-forward-design.md) 记录产品目标和操作示例，下表各文档分别定义首版实现契约。当前可构建协议、Worker 和独立探针，见 [构建与验证](0011-worker-validation.md)。本机服务、管理 CLI 和发布包尚未实现。
+Linux x64 用户运行一个常驻服务。受信任的本机客户端通过认证后，共享已登记的 SSH 主机和全部串口会话。远端只运行按需部署的 Windows x64 或 Linux x64 Worker。[初稿](0001-com-forward-design.md) 记录产品目标和操作示例，下表各文档分别定义首版实现契约。构建、测试和已验证范围见 [Worker 与探针](0011-worker-validation.md) 和 [服务与发布包](0012-service-validation.md)。
 
 ## 1. 开发入口
 

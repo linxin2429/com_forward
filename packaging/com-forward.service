@@ -1,0 +1,15 @@
+[Unit]
+Description=com-forward MCP serial service
+
+[Service]
+Type=simple
+ExecStart="@PROGRAM@" serve
+UMask=0077
+Restart=on-failure
+RestartSec=3s
+KillMode=mixed
+TimeoutStopSec=70s
+StandardError=journal
+
+[Install]
+WantedBy=default.target

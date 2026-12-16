@@ -11,7 +11,7 @@ make build
 make check
 ```
 
-`target/debug/com-forward-worker` 只接受 [协议 v1](0005-protocol.md) 二进制管道。测试中的 PTY 入口独立于这个文件。服务 crate 目前提供 Tokio 管道读写和握手校验。
+`target/debug/com-forward-worker` 只接受 [协议 v1](0005-protocol.md) 二进制管道。测试中的 PTY 入口独立于这个文件。服务端管道读写、握手及上层调用的检查见 [服务与发布包](0012-service-validation.md)。
 
 ## 独立探针
 
