@@ -1,0 +1,115 @@
+# 0008 安装、主机登记与管理接口
+
+[总设计](0002-architecture.md) · [SSH](0007-ssh.md) · [MCP 类型](0003-mcp.md)
+
+## 1. 安装与文件布局
+
+首版按 Linux 当前用户安装，无需 root。使用 XDG 绝对目录，CONFIG、DATA、STATE 未设置或为空时分别取 `~/.config`、`~/.local/share`、`~/.local/state`。RUNTIME 必须为当前用户拥有的有效运行目录。CLI 与 systemd 用户管理器使用相同的 XDG 设置。创建应用私有目录 0700，umask 0077，检查所有者、文件类型和权限，拒绝跟随指向其他位置的链接。下表中由安装器管理的入口链接例外，需校验预期目标。
+
+| 位置 | 内容与权限 |
+| --- | --- |
+| `~/.local/bin/com-forward`、`~/.local/bin/com-forward-askpass` | 指向当前发布目录内同一可执行程序的链接，由 argv[0] 分派 |
+| `$XDG_DATA_HOME/com-forward/releases/<version>/` | `com-forward`、`workers/linux-x64/com-forward-worker`、`workers/windows-x64/com-forward-worker.exe`、`manifest.json`。本机程序 0700，Worker 作为上传文件保存 |
+| `$XDG_DATA_HOME/com-forward/current` | 原子切换到已验证的版本目录，服务运行期间固定解析后的发布目录 |
+| `$XDG_CONFIG_HOME/com-forward/` | `hosts.json`、`known_hosts`、`token`、`config.lock`，均 0600 |
+| `$XDG_CONFIG_HOME/systemd/user/com-forward.service` | 安装时生成的用户 unit，ExecStart 使用绝对程序路径并正确转义 |
+| `$XDG_RUNTIME_DIR/com-forward/` | 服务单例锁、主连接套接字和登记检查暂存入口 |
+| `$XDG_STATE_HOME/com-forward/logs/` | [会话目录与容量管理](0009-logging.md) |
+
+发布包解压后的根目录与上表版本目录相同。manifest 的格式如下，示例摘要为占位值。version 取 Cargo 包版本，protocol 必须与编译常量一致，workers 恰含两个平台到 SHA-256 的映射。路径由平台固定推导，禁止从清单接收任意文件名。校验和用于检查包内一致性，安装者需信任发布包来源。
+
+```json
+{
+  "version": "0.1.0",
+  "protocol": 1,
+  "workers": {
+    "linux-x64": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "windows-x64": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  }
+}
+```
+
+### install 与生命周期
+
+预检固定端口 `127.0.0.1:17836`。若当前用户的受管 unit 正在运行，先核对 unit、主进程和监听套接字归属，再按升级流程处理。其他情况下尝试独占绑定并立即释放测试监听。其他用户的实例同样会冲突。遇到占用或无法确定归属时停止安装，报告地址及检查方法，禁止终止未知进程或向它发送 Token。预检与正式启动之间仍可能发生竞争，最终以服务 bind 结果为准。
+
+CLI 发送管理令牌前，通过用户 systemd 取得服务 MainPID，将 `/proc/net/tcp` 中目标 IPv4 监听套接字的 inode 与 `/proc/<MainPID>/fd/` 中的 socket 链接匹配。监听者不符、服务已退出或无法读取时明确报错。安装或重启后，若主进程仍在启动且端口尚未监听，最多等待 30 秒。
+
+1. `./com-forward install` 预检架构、systemd 用户管理器、OpenSSH 版本、程序与 Worker 清单、目标位置所有权和既有安装。未知同名文件或同版本不同内容明确报错。保留已有配置、信任、Token 和日志。首次创建空登记及信任文件，用系统随机源取 32 字节写为 64 位小写 hex Token，文件末尾一个 LF，读取时只去掉该 LF。
+2. 在目标文件系统暂存发布目录和 unit，校验后改名。首次安装生成入口链接。升级前停止旧服务，说明升级会结束现有会话。原子切换 current 和 unit，执行 `systemctl --user daemon-reload`、`systemctl --user enable --now com-forward.service`。同版本同内容重装不重置凭据。同名目标仅更新本安装所管理的内容。
+3. unit 使用 `Type=simple`、`ExecStart=<绝对路径> serve`、`UMask=0077`、`Restart=on-failure`、`RestartSec=3s`、`KillMode=mixed`、`TimeoutStopSec=70s`、`WantedBy=default.target`。登录自启，不启用 linger。SIGTERM 由服务先执行 [停机次序](0002-architecture.md)，超时后 systemd 清理整个控制组。
+4. 以管理 status 验证运行版本和地址后才报告成功，打印 MCP URL、Token 文件路径和注册命令，禁止打印 Token。失败返回阶段、systemd 诊断位置和当前生效版本。升级失败时恢复安装前的入口、unit 和启停状态，恢复失败也明确列出。已结束会话不能恢复。
+5. `restart` 和 `stop` 调用对应用户 unit 命令并检查最终状态。restart 再做 status 检查。`uninstall` disable --now、删除本安装的 unit、入口及受管发布文件、daemon-reload。保留登记、凭据、Token、信任、日志和远端 Worker，列出保留位置。需清除主机凭据时在卸载前执行 host remove。
+
+Codex 注册命令只需运行一次。下列环境变量仅对当前 shell 及子进程生效。新终端启动 Codex 前需重新加载 Token，可将读取文件和 export 的部分放入受信任的启动脚本，或仅为 Codex 启动进程设置。不要将令牌值写进脚本或开启命令跟踪。其他支持 Streamable HTTP 的客户端使用同一地址和 Bearer Token。
+
+```bash
+export COM_FORWARD_URL=http://127.0.0.1:17836/mcp
+COM_FORWARD_TOKEN="$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/com-forward/token")"
+export COM_FORWARD_TOKEN
+codex mcp add com-forward --url "$COM_FORWARD_URL" \
+  --bearer-token-env-var COM_FORWARD_TOKEN
+```
+
+## 2. CLI 与配置模型
+
+| 命令 | 行为 |
+| --- | --- |
+| `host add <alias> --address <addr> --user <user> --platform <platform> --auth <mode> [--port <n>] [--identity-file <path>]` | 只新增，重复别名拒绝。验证、连接检查、提交登记 |
+| `host list` | 离线读快照，输出别名、平台、地址、端口、用户和认证方式，隐藏引用和密码 |
+| `host remove <alias>` | 删除登记及其独占的 Secret Service 条目，保留 known_hosts 和用户密钥文件 |
+| `status`、`session list`、`session close <session_id>` | 访问下述管理接口，close 为强制关闭 |
+| `serve` | 用户服务前台主进程，运行到停机信号，不再派生服务实例 |
+
+别名匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,62}`。address 为 IPv4、无方括号的 IPv6 或合法 ASCII DNS 主机名，不接受协议、内嵌用户、端口或选项。端口 1～65535，默认 22。user 为非空用户名，拒绝控制字符和选项注入，带空格用户名作为一个值传递。platform 只取 linux-x64、windows-x64。CLI 成功退出 0，解析或用法错误 2，其他失败 1，诊断写 stderr。服务不可达直接报告并提供 unit 状态，不能自行启动第二个服务。
+
+`hosts.json` 顶层 schema 为 1，hosts 是别名到 HostSpec 的映射。拒绝重复键、未知版本、未知字段、认证变体不匹配，空登记为 `{"schema":1,"hosts":{}}`。
+
+```json
+{
+  "schema": 1,
+  "hosts": {
+    "win-pc": {
+      "address": "192.0.2.10",
+      "port": 22,
+      "user": "example",
+      "platform": "windows-x64",
+      "auth": {"kind":"password","credential_ref":"cf_0123456789abcdef0123456789abcdef"}
+    },
+    "lab": {
+      "address": "192.0.2.11",
+      "port": 22,
+      "user": "example",
+      "platform": "linux-x64",
+      "auth": {"kind":"agent"}
+    }
+  }
+}
+```
+
+第三种变体为 `{"kind":"key","identity_file":"/home/example/.ssh/lab_ed25519"}`，仅该模式要求 --identity-file，保存校验后的绝对路径，不复制私钥。密码模式必须从控制终端无回显读取，拒绝空值、NUL 和换行。Secret Service 使用 `application=com-forward` 和 `credential_ref=cf_<随机128位小写hex>` 唯一定位，别名用于用户可读标签，禁止按别名模糊检索。
+
+### 写入事务与并发修改
+
+1. 修改时持有 config.lock 独占文件锁并重新读取完整配置。host add 生成全新引用并暂存凭据，使用 [登记检查](0007-ssh.md) 的临时信任文件。连接失败时删除本次暂存项，不发表登记或信任；清理失败同时报告引用供定位。
+2. 按文件在同目录独占新建临时文件、写完、sync_all、rename、同步父目录。先发布已确认的信任，再以 hosts.json 改名为登记生效点。多个文件和 Secret Service 之间没有跨系统原子提交。登记改名前失败清理本次凭据，已发布的信任保留并明确报告。改名后同步失败报告已可见但持久性未知，不能删除已被引用的凭据。
+3. remove 先移除配置并确认持久化，再清除对应凭据，失败要报告已删除登记和未清除的凭据引用。用户自己的 key、agent 和信任记录不随登记删除。
+4. 服务每次 hosts、list 和 open 读取一个完整快照，文件损坏时失败，不使用旧缓存。已开始的操作沿用原快照，删除登记阻止新的连接操作，现有串口继续到关闭，仍可用 sessions 找回。需要立即断开时用 session close。重用别名且配置改变的规则见 [主连接租约](0007-ssh.md)。
+
+## 3. 本机管理 HTTP
+
+与 MCP 共用端口、来源检查和认证。固定前缀 `/admin/v1`。无查询参数，成功 200 application/json。CLI 不暴露运行时替换地址或外发 Token 的选项。
+
+| 方法与相对路径 | 输入 | 结果 |
+| --- | --- | --- |
+| GET /status | 无正文 | `{version,pid,started_at,open_sessions,closed_sessions,masters}`，masters 为活主连接数，含空闲 |
+| GET /sessions | 无正文 | 与 serial_sessions 同一快照和 SessionInfo |
+| POST /sessions/{session_id}/close | JSON 空对象 | 与 serial_close 同一释放结果 |
+
+强制关闭先原子标记 Closing，阻止新调用，唤醒 read 或 wait 返回已到数据和 closed。若写仍未确认则终止通道并向原调用报告 WRITE_UNCERTAIN。等待已有操作归还许可，复用唯一收尾任务；已有关闭任务时只等待该任务，不再发 Close。超时后任务继续，CLI 明确提示查询列表。普通 MCP close 遇到操作冲突仍返回 SESSION_BUSY。
+
+错误正文使用 [Error](0003-mcp.md)。认证与来源按入口规则；参数错误 400，未知资源或会话 404，方法不支持 405，状态冲突 409，超时 504，停机 503，其他内部或清理错误 500。管理 CLI 只读 Token 文件，禁用代理和重定向，关闭命令 HTTP 超时设为 60 秒。服务运行日志只记录阶段、别名、会话 ID、字节计数、状态和脱敏错误，不记录请求正文、Authorization、凭据和串口内容。
+
+### 运行诊断
+
+服务向 stderr 输出，unit 设置 `StandardError=journal`。用 `journalctl --user -u com-forward.service -n 100` 查看最近记录。默认 info，允许通过用户 unit 的 Environment 设置 `COM_FORWARD_LOG_LEVEL` 为 error、warn、info 或 debug，重启后生效。非法值启动时报错。debug 也只增加耗时、进程退出状态和连接代号，沿用相同的敏感信息限制。运行诊断与 [会话日志](0009-logging.md) 分开。

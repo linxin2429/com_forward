@@ -1,5 +1,7 @@
 # com-forward 远程串口 MCP 服务设计
 
+> 本文概述需求和交互示例。开发从 [0002 总体设计与开发索引](0002-architecture.md) 开始。若本文与 0002～0010 有差异，以索引中对应模块的设计和验收契约为准。
+
 ## 1. 目标与运行方式
 
 Agent 通过 MCP 枚举、打开和控制 SSH 主机上的串口，持续接收设备日志，发送文本或二进制数据，并等待设备响应。首版支持 Linux x64 本机和 Windows x64、Linux x64 远端。
@@ -41,7 +43,7 @@ flowchart LR
 
 - 同一主机的首次连接串行建立，控制套接字放在 `$XDG_RUNTIME_DIR/com-forward/` 下。`ControlPath` 的文件名取登记别名、地址、端口、用户和认证配置的哈希，既保证配置改变后不复用旧连接，也避免超出 Unix socket 约 108 字节的路径上限。
 - 主连接由服务统一建立。开通道的 ssh 和 sftp 命令均附加 `-o ControlMaster=no -o ProxyCommand=false`：控制套接字有效时直接复用，不执行 ProxyCommand；套接字失效时，OpenSSH 默认会另建独立连接，此时连接立即失败，不访问网络，由服务报告连接失败。这样任何通道都不会绕过主连接的认证和生命周期管理。
-- 主连接使用 `ControlPersist=yes`，生命周期由服务管理。服务记录每台主机正在使用的通道（串口 Worker、枚举和部署），通道数归零后开始计时，满 10 分钟仍无新通道时，在主机锁内执行 `ssh -O exit` 关闭主连接。开新通道和关闭主连接持有同一把锁，不会出现主连接到期退出时恰好开通道的竞态。
+- 服务直接启动并监督前台 `ssh -M -N -T` 主连接，以 `ssh -O check` 确认就绪。串口 Worker、枚举和部署全部归还租约后开始计时。满 10 分钟仍空闲时，在主机锁内标记停止，再执行 `ssh -O exit` 并等待子进程退出。开通道和进入停止状态使用同一把锁。
 - 单个 Worker 或通道退出只结束对应会话。主连接进程退出或底层连接断开时，共用它的会话全部转为 `closed`，记录同一断开原因，其他主机不受影响。下次操作可建立新主连接，已断开的串口需要显式重新打开，未确认的写入不得重放。
 - 本机服务重启会结束全部会话。正常停止时关闭 Worker、刷新日志并退出本服务管理的主连接。
 
@@ -106,7 +108,7 @@ codex mcp add com-forward --url "$COM_FORWARD_URL" \
 | `serial_hosts` | 无 | 返回已登记的主机别名和平台 |
 | `serial_list` | `host` | 返回远端串口名称和可用的设备描述，标出被本服务会话占用的端口 |
 | `serial_open` | `host`、`port`，可选 `baud_rate`、`data_bits`、`parity`、`stop_bits`、`idle_timeout_min`、`log_mode` | 独占打开串口，返回随机生成的 `session_id` 和本机日志路径 `log_path` |
-| `serial_sessions` | 无 | 列出尚未释放的会话及其主机、端口、状态、打开时间、最近调用时间和 `log_path` |
+| `serial_sessions` | 无 | 列出尚未释放的会话及其主机、端口、状态、打开时间、最近调用时间、缓冲区边界、共享读位置和 `log_path` |
 | `serial_read` | `session_id`，可选 `timeout_ms`、`until`、`cursor`、`max_bytes`、`encoding` | 读取已接收的数据，或等待新数据及指定内容 |
 | `serial_write` | `session_id`、`data`，可选 `encoding`、`line_ending`、`wait` | 发送数据，可在同一次调用中等待响应 |
 | `serial_close` | `session_id` | 关闭串口，刷新已启用的会话日志，释放会话资源 |
@@ -127,8 +129,8 @@ codex mcp add com-forward --url "$COM_FORWARD_URL" \
 
 ```json
 {
-  "session_id": "s_7f32a1",
-  "log_path": "/home/example/.local/state/com-forward/logs/win-pc/COM4/20261216T023000Z_s_7f32a1/current.jsonl"
+  "session_id": "s_0123456789abcdef0123456789abcdef",
+  "log_path": "/home/example/.local/state/com-forward/logs/win-pc/COM4/20261216T023000Z_s_0123456789abcdef0123456789abcdef/current.jsonl"
 }
 ```
 
@@ -136,7 +138,7 @@ codex mcp add com-forward --url "$COM_FORWARD_URL" \
 
 ```json
 {
-  "session_id": "s_7f32a1",
+  "session_id": "s_0123456789abcdef0123456789abcdef",
   "data": "AT",
   "encoding": "utf8",
   "line_ending": "crlf",
@@ -153,7 +155,9 @@ codex mcp add com-forward --url "$COM_FORWARD_URL" \
 {
   "data": "AT\r\nOK",
   "matched": "OK",
+  "cursor": 0,
   "next_cursor": 6,
+  "skipped_bytes": 0,
   "lost_bytes": 0,
   "pending_bytes": 2,
   "state": "open"
@@ -165,15 +169,15 @@ codex mcp add com-forward --url "$COM_FORWARD_URL" \
 - **串口参数**：默认 115200 波特率、8 个数据位、无校验、1 个停止位、无流控。打开时可指定波特率、数据位、校验位和停止位。
 - **编码**：支持 `utf8` 文本和 `hex` 字节。`utf8` 模式下无效字节替换为 U+FFFD，返回内容不在多字节字符中间截断。换行符可选 `none`、`cr`、`lf`、`crlf`，默认不追加。
 - **缓冲与游标**：每个会话分配 1 MiB 环形接收缓冲区，单次默认最多返回 8 KiB，`max_bytes` 上限 64 KiB。游标是会话打开以来的接收字节序号。未传游标时从会话的读取位置继续，每次读取和带 `wait` 的写入都把读取位置移到 `next_cursor`。指定游标可回看缓冲区内的历史数据。请求的数据已被覆盖时，在 `lost_bytes` 中返回丢失字节数，并从最早可用的数据继续。`pending_bytes` 表示 `next_cursor` 之后已收到、尚未返回的字节数。
-- **等待**：`until` 为一个或多个字面字符串，按原始字节匹配，支持跨多个接收片段的提示符，任一命中即返回，`matched` 给出命中的字符串。命中位置超过 `max_bytes` 时先返回前 `max_bytes` 字节，其余通过后续读取获取。未指定 `until` 时，收到新数据后静默 100 ms 或达到 `max_bytes` 即返回。等待设备响应超时返回已收到的数据，`matched` 为 `null`，不作为错误。
+- **等待**：`until` 按原始字节匹配，单个模式必须能放入一页。带 until 的读和写入后的 wait 默认等 3000 ms，普通读取默认立即返回。命中时 `matched` 给出原字符串。分页或超时未命中时，可能构成提示符的末尾前缀留在 `pending_bytes` 中，用相同条件从 `next_cursor` 续读。省略 until 可直接取回这些字节。无 until 的等待在已有数据静默 100 ms 或满页时返回。超时属于成功结果。
 - **调用时限**：`timeout_ms` 上限为 `50000`（50 秒）。按客户端工具超时 60 秒计算，给传输和结果处理预留 10 秒。服务从收到读写请求开始计算 50 秒总预算。需要更长等待时，使用 `serial_read` 和 `next_cursor` 继续读取，不重复发送指令。客户端设置了更短时限时，调用方应相应缩短等待。
 - **写入上限**：单次写入最多 64 KiB（编码转换并追加换行符后）。服务按“字节数 × 每帧位数 ÷ 波特率”估算发送耗时，每帧位数为起始位、数据位、校验位与停止位之和，超出剩余预算时直接拒绝，不向 Worker 发出写入，避免必然出现的 `WRITE_UNCERTAIN`。拒绝时返回 `WRITE_TOO_LARGE`，附估算耗时，调用方应拆分数据后分次发送。
-- **写入并等待**：携带 `wait` 发送指令时，在写入前记录接收位置，从该位置开始匹配，避免漏掉快速回复或匹配历史数据。收到 Worker 写入确认后，按 `wait.timeout_ms` 与调用剩余预算中的较小值等待响应。总预算耗尽时写入仍未确认，返回 `WRITE_UNCERTAIN`。
+- **写入并等待**：携带 `wait` 发送指令时，在写入前记录接收尾，从该位置开始匹配。结果的 `cursor` 给出实际起点，`skipped_bytes` 给出从原共享读位置跳到写前接收尾的字节数。收到 Worker 写入确认后，按 `wait.timeout_ms` 与调用剩余预算中的较小值等待响应。总预算耗尽时写入仍未确认，返回 `WRITE_UNCERTAIN`，关闭该通道，不自动重发。
 - **会话状态**：`state` 为 `open` 或 `closed`。SSH 断线、设备拔出或 Worker 退出后，会话转为 `closed` 并附原因，缓冲区仍可读取，直到调用 `serial_close` 或空闲回收。
 
 ### 独占、并发与资源回收
 
-同一串口（主机别名加端口名）只允许一个会话持有，Worker 以独占方式打开串口。端口被本服务的会话占用时返回 `PORT_BUSY`，附带占用会话的 `session_id` 和最近调用时间；被其他程序占用时同样返回 `PORT_BUSY` 并注明来自外部程序。Agent 在上下文压缩等情况下丢失会话标识时，可通过 `serial_sessions` 找回，用户也可用 `com-forward session close` 强制关闭。
+同一串口（主机别名加端口名）只允许一个会话持有，Worker 以独占方式打开串口。端口被本服务已发布会话占用时返回 `PORT_BUSY`，附带占用会话的 `session_id` 和最近调用时间。确认外部占用时同样返回 `PORT_BUSY` 并注明来自外部程序。Windows 错误 5 可能由占用或权限引起，保留系统码并提示两种可能。Agent 可通过 `serial_sessions` 找回会话和游标，用户也可用 `com-forward session close` 强制关闭。
 
 同一会话同一时间只执行一个操作，执行期间的其他调用立即返回 `SESSION_BUSY`，不排队，避免排队时间超出客户端的工具调用超时，也防止其他操作插入一次发送与等待回复的过程。不同会话可并行使用。
 
@@ -192,12 +196,12 @@ codex mcp add com-forward --url "$COM_FORWARD_URL" \
 | `HANDSHAKE_FAILED` | 通道不透明、shell 输出干扰或协议版本不符 |
 | `PORT_NOT_FOUND` | 远端没有该串口 |
 | `PORT_BUSY` | 串口被本服务会话或外部程序占用 |
-| `PERMISSION_DENIED` | 远端用户无权打开串口 |
+| `PERMISSION_DENIED` | 系统拒绝打开串口。Windows 错误 5 同时提示检查外部占用和权限 |
 | `SESSION_NOT_FOUND` | 会话不存在或已释放 |
 | `SESSION_BUSY` | 会话正在执行其他操作 |
 | `SESSION_CLOSED` | 会话已断开，附断开原因 |
 | `WRITE_TOO_LARGE` | 单次写入超过 64 KiB，或估算发送耗时超出调用预算，未写入 |
-| `WRITE_UNCERTAIN` | 无法确认数据是否已写入串口 |
+| `WRITE_UNCERTAIN` | 无法确认完整写入，会话转为 closed，禁止自动重发 |
 | `LOG_FAILED` | 会话日志创建、写入、轮转或刷新失败，附具体原因和受影响的路径。作为 `serial_open` 的错误或会话关闭原因返回 |
 
 服务运行日志只记录会话元数据、字节数和错误，不记录串口载荷、发送内容和凭据。串口收发内容由独立的会话日志保存。
@@ -234,7 +238,7 @@ codex mcp add com-forward --url "$COM_FORWARD_URL" \
 - 使用有界队列异步批量写入。从本机收到首个待写片段起，分段和刷新共用 100 ms 的计时窗口。关闭会话时写完剩余记录并刷新，随后才报告关闭成功。进程异常退出时，尚未刷新的尾部数据可能丢失。
 - 单文件上限 50 MiB，在完整记录之间轮转。依次归档为 `000001.jsonl`、`000002.jsonl` 等，并继续写入同一路径的 `current.jsonl`。会话内按文件名升序读取即可恢复写入顺序。
 - 所有会话日志默认共用 1 GiB 容量，按结束时间从早到晚清理已结束的会话目录。保留活动会话，因此输出量大的长时间采集可能单独占满容量。
-- 清理后空间仍不足、队列满或磁盘写入失败时，关闭受影响的会话：Worker 关闭串口，会话转为 `closed`，原因为 `LOG_FAILED`，`session.json` 标记记录不完整。日志失败异步发生，Agent 在下一次调用该会话时收到 `SESSION_CLOSED` 及该原因，缓冲区中已收到的数据仍可读取。已发出但未确认的写入仍按 `WRITE_UNCERTAIN` 处理。
+- 清理后空间仍不足、队列满或磁盘写入失败时，Worker 关闭串口，会话转为 `closed`，原因为 `LOG_FAILED`，`session.json` 标记记录不完整。读取仍可返回缓冲区数据及断开原因，后续写入返回 `SESSION_CLOSED` 及该原因。已发出但未确认的写入仍按 `WRITE_UNCERTAIN` 处理。
 
 ### Agent 如何检索
 
@@ -318,7 +322,7 @@ Windows 模拟测试覆盖本机服务对 Windows 返回数据的处理。Window
 ## 8. 实施顺序
 
 1. 建立 Cargo Workspace、共享通信协议（含握手、心跳和采集时间）和 Mock 测试环境。
-2. 实现 Worker，通过 PTY 验证串口收发、采集时间、心跳超时和资源释放。
+2. 实现 Worker，通过 PTY 验证串口收发、采集时间、心跳超时和资源释放。随即在隔离的 Windows 环境验证 SSH 双向字节透明性，见 [0010 阶段 B1](0010-verification.md)。
 3. 实现 SSH 主连接、主机密钥与密码认证、按需部署、会话管理、接收缓冲区和本地会话日志。
 4. 实现 MCP 工具、管理 CLI、管理接口和用户级服务安装。
 5. 完成异常场景验证、编译与内存测量、跨平台打包和 COM4 实机验收。
