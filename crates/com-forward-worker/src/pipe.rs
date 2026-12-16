@@ -1,5 +1,6 @@
+pub use crate::stdio::send;
 use com_forward_protocol::{Frame, WireError, frame_len};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 
 fn invalid(e: WireError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, e)
@@ -19,9 +20,4 @@ pub fn read_frame(input: &mut impl Read) -> io::Result<Option<Frame>> {
     let mut body = vec![0; frame_len(length).map_err(invalid)?];
     input.read_exact(&mut body)?;
     Frame::decode(&body).map(Some).map_err(invalid)
-}
-
-pub fn send(output: &mut impl Write, bytes: &[u8]) -> io::Result<()> {
-    output.write_all(bytes)?;
-    output.flush()
 }

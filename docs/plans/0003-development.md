@@ -6,7 +6,7 @@
 
 - [x] A 建立三个 crate、固定工具链和锁文件、Makefile。共享协议只负责字节和状态校验，Worker 同步管道和服务异步管道分别验证固定向量、分片、EOF、越界和失序。使用已安装的 stable（1.100.1）通过 make check。
 - [x] B 实现 Linux 与 Windows Worker。make check 通过协议、平台适配和独立进程 PTY 测试。W1、W2、W4 使用真实管道，W3 用临时 sysfs 和模拟 serialport 返回值。生产入口验证 Hello 和方向错误。Windows GNU 目标通过 Clippy 与构建，未运行 Windows API 或驱动测试。
-- [ ] B1 独立构建探针并验证本地双向字节。真实 Windows 默认 shell 和驱动行为需要获授权的隔离主机，分开记录。
+- [x] B1 独立构建探针，完成连续和分片双向管道校验及 3 项异常与调用参数测试。交叉构建 Windows x64 Worker 与探针并核对导入表。无获授权的隔离主机，cmd、Windows PowerShell 5.1 和驱动实测均未运行。详见 [验证记录](../0011-worker-validation.md)。
 
 本轮交付至 B1 探针，C～F 不在本轮范围。
 
