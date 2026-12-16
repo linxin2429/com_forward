@@ -1,0 +1,20 @@
+[package]
+name = "com-forward-worker"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+com-forward-protocol.workspace = true
+sha2.workspace = true
+serialport = { version = "4.10.1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Devices_Communication", "Win32_Foundation", "Win32_Security",
+    "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Threading",
+] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { version = "0.31", features = ["term", "fs", "poll"] }
+tempfile = "3"
