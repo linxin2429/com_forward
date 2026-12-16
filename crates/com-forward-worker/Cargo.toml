@@ -18,3 +18,7 @@ windows-sys = { version = "0.52", features = [
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { version = "0.31", features = ["term", "fs", "poll"] }
 tempfile = "3"
+
+[[test]]
+name = "pty"
+harness = false
