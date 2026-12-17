@@ -1,0 +1,18 @@
+{
+  "name": "com-forward",
+  "version": "0.1.1",
+  "description": "通过本机 com-forward 服务访问已登记主机的串口。",
+  "mcpServers": {
+    "com-forward": {
+      "url": "http://127.0.0.1:17836/mcp",
+      "http_headers_helper": "XDG_RUNTIME_DIR=\"${XDG_RUNTIME_DIR:-/run/user/$(id -u)}\" \"$HOME/.local/bin/com-forward\" mcp-headers"
+    }
+  },
+  "interface": {
+    "displayName": "com-forward",
+    "shortDescription": "枚举远端串口，收发数据并管理共享会话",
+    "category": "Developer Tools",
+    "capabilities": ["Read", "Write"],
+    "defaultPrompt": ["列出已登记的主机和现有串口会话，不打开设备。"]
+  }
+}

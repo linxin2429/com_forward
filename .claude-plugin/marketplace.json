@@ -1,0 +1,12 @@
+{
+  "name": "com-forward-local",
+  "description": "为 Claude Code 提供远程串口访问工具。",
+  "owner": { "name": "com-forward" },
+  "plugins": [
+    {
+      "name": "com-forward",
+      "source": "./plugin",
+      "description": "通过本机 com-forward 服务访问已登记主机的串口。"
+    }
+  ]
+}

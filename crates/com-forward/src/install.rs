@@ -12,7 +12,7 @@ use std::{
     fs::{self, File, Permissions},
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink},
+    os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
@@ -146,6 +146,18 @@ fn owner(paths: &Paths) -> Result<u32> {
         }
     }
     bail!("监听套接字不属于用户服务")
+}
+pub fn mcp_headers(paths: &Paths) -> Result<()> {
+    // 只允许通过客户端捕获的管道传递认证头，避免误写到终端或普通文件。
+    let output = fs::metadata("/proc/self/fd/1")?.file_type();
+    ensure!(output.is_fifo() || output.is_socket(), "需要客户端输出管道");
+    owner(paths)?;
+    let token = paths.token()?;
+    writeln!(
+        std::io::stdout().lock(),
+        r#"{{"Authorization":"Bearer {token}"}}"#
+    )?;
+    Ok(())
 }
 pub fn admin(paths: &Paths, route: &str) -> Result<Value> {
     let mut stream = TcpStream::connect_timeout(&ADDRESS.parse()?, Duration::from_secs(2))?;
@@ -414,7 +426,7 @@ pub fn install(paths: &Paths) -> Result<()> {
         bail!("安装失败 {e:#}，已恢复入口。请检查 journalctl --user -u {UNIT}")
     }
     println!(
-        "MCP http://{ADDRESS}/mcp\nToken 文件 {}\nexport COM_FORWARD_URL=http://{ADDRESS}/mcp\nCOM_FORWARD_TOKEN=\"$(cat \"${{XDG_CONFIG_HOME:-$HOME/.config}}/com-forward/token\")\"\nexport COM_FORWARD_TOKEN\ncodex mcp add com-forward --url \"$COM_FORWARD_URL\" --bearer-token-env-var COM_FORWARD_TOKEN",
+        "MCP http://{ADDRESS}/mcp\nToken 文件 {}\n请按仓库 README 安装 Codex 或 Claude Code 插件 com-forward@com-forward-local",
         paths.config.join("token").display()
     );
     Ok(())

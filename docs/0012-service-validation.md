@@ -12,7 +12,7 @@ make check
 make probe-local
 make test-mux
 make package
-(cd target/dist && sha256sum -c com-forward-0.1.0-linux-x64.tar.gz.sha256)
+(cd target/dist && sha256sum -c com-forward-0.1.1-linux-x64.tar.gz.sha256)
 ```
 
 - `make test-mux` 是独立检查，需要非 root 测试用户、OpenSSH 客户端、ssh-keygen 和 /usr/sbin/sshd。临时密钥和主机信任文件均位于私有测试目录。sshd -i 通过匿名管道收发，只允许 internal-sftp，初始目录为测试目录。没有网络监听，不安装服务。
@@ -57,6 +57,8 @@ Ubuntu 24.04 x64，Intel Core i5-10400，12 个逻辑 CPU，约 15 GiB 内存。
 
 ## 验收边界
 
-尚未在真实用户环境执行 systemd 安装、升级回滚、登录自启、卸载、Secret Service 存取或 Codex 注册。尚未逐项注入磁盘写半行、同步失败和全部启停竞态。Worker 的 Linux PTY 与服务的模拟 Worker 分别验收，未在真实 SSH 链路上访问串口。Windows 默认 shell 透明性、驱动、真实端口和 COM4 均未运行。
+在没有活动会话的 Linux 用户环境中，0.1.1 发布包完成升级，systemd 用户服务处于 enabled 状态，运行版本和安装程序摘要核对通过。Codex CLI 0.178.0 和 Claude Code 2.1.351 均从本地市场安装并启用了插件。移除独立登记后，新进程各发现一个服务和七个工具。Codex 通过 app-server 调用 `serial_sessions` 得到结构化结果，Claude Code 的 `mcp_status` 返回 connected。
+
+尚未在真实用户环境验证全新安装、升级回滚、登录自启、卸载或 Secret Service 存取。尚未逐项注入磁盘写半行、同步失败和全部启停竞态。Worker 的 Linux PTY 与服务的模拟 Worker 分别验收，未在真实 SSH 链路上访问串口。Windows 默认 shell 透明性、驱动、真实端口和 COM4 均未运行。
 
 `make test-live HOST=win-pc` 只用于已授权的 Windows 测试别名，需安装并运行服务。它会要求在控制终端再次输入别名，检查现有会话，以 off 模式仅打开 COM4。登录指令和能区分回显、背景输出的回复特征均无回显读取，指令只发送一次。停机前检查其他会话。测试期间应独占该测试环境，避免其他客户端在检查后打开新会话。需在目标机独立核对默认 shell、进程退出和部署记录。

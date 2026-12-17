@@ -87,19 +87,12 @@ com-forward session list
 ```
 
 - **服务**：`install` 安装并启动一个 `systemd --user` 服务，用户登录后自动运行，未启用 linger 时随用户注销停止。通过 `restart`、`stop` 和 `uninstall` 管理服务，通过 `host remove win-pc` 删除主机登记。
-- **MCP 访问**：仅监听本机回环地址的固定端口，使用 Bearer Token 认证。安装时生成令牌，配置目录权限为 `0700`，令牌文件权限为 `0600`，并提供客户端注册命令。多个客户端连接同一地址。
+- **MCP 访问**：仅监听本机回环地址的固定端口，使用 Bearer Token 认证。安装时生成令牌，配置目录权限为 `0700`，令牌文件权限为 `0600`。Codex 和 Claude Code 通过[客户端插件](../README.md#安装客户端插件)连接同一地址。
 - **配置与管理**：CLI 原子写入配置文件，服务每次连接主机时读取，登记变更无需重启服务。`status`、`session list` 和 `session close` 通过本机管理接口访问运行中的服务，使用同一令牌。
 - **主机登记**：记录别名、地址、SSH 端口、用户名、平台及认证方式。`host add` 结束前执行一次连接检查，失败时不保存登记。
 - **认证**：选择密码认证时交互输入密码，存入 Linux Secret Service，配置只保存凭据引用。建立主连接时，将 `SSH_ASKPASS` 设为安装时提供的可执行入口 `com-forward-askpass` 的绝对路径，并设置 `SSH_ASKPASS_REQUIRE=force`（需 OpenSSH 8.4 及以上，本机为 9.6）。该入口复用本机 CLI 取回密码，通过服务为 ssh 设置的环境变量确定主机别名。它只应答密码提示，遇到二次验证等其他提示时以非零状态退出，不把密码填入其他提示。Secret Service 不可用或钥匙环未解锁时明确报错。密钥认证使用 ssh-agent 或无口令密钥，服务不交互输入口令。
 - **主机密钥**：同时使用用户的 `known_hosts` 和 com-forward 自己的 `known_hosts`，严格校验。`host add` 遇到未知主机密钥时显示指纹，用户确认后写入 com-forward 的文件；密钥变化时报错，不自动替换。MCP 工具只接受已登记的主机别名，不接受 SSH 密码、任意远程命令或程序路径。
 - **Worker 部署**：首次使用主机时，通过主连接上的 SFTP 将发布包中对应平台的 Worker 上传到远端用户主目录下的固定相对路径，文件名包含程序内容哈希，同名文件已存在时跳过上传。先写临时文件再改名，Linux 端设置可执行权限；同一主机的部署在服务内串行执行。上传路径和启动命令都相对主目录，不包含用户名，兼容 Windows 的 cmd 和 PowerShell 默认 shell。上传或启动失败时报告具体阶段和原因。
-
-Codex 注册示例中，`COM_FORWARD_URL` 为安装时提供的 MCP 地址，`COM_FORWARD_TOKEN` 由启动 Codex 的环境提供。
-
-```bash
-codex mcp add com-forward --url "$COM_FORWARD_URL" \
-  --bearer-token-env-var COM_FORWARD_TOKEN
-```
 
 ## 4. MCP 工具与会话
 

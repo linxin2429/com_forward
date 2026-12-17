@@ -38,17 +38,20 @@ CLI 发送管理令牌前，通过用户 systemd 取得服务 MainPID，将 `/pr
 1. `./com-forward install` 预检架构、systemd 用户管理器、OpenSSH 版本、程序与 Worker 清单、目标位置所有权和既有安装。未知同名文件或同版本不同内容明确报错。保留已有配置、信任、Token 和日志。首次创建空登记及信任文件，用系统随机源取 32 字节写为 64 位小写 hex Token，文件末尾一个 LF，读取时只去掉该 LF。
 2. 在目标文件系统暂存发布目录和 unit，校验后改名。首次安装生成入口链接。升级前停止旧服务，说明升级会结束现有会话。原子切换 current 和 unit，执行 `systemctl --user daemon-reload`、`systemctl --user enable --now com-forward.service`。同版本同内容重装不重置凭据。同名目标仅更新本安装所管理的内容。
 3. unit 使用 `Type=simple`、`ExecStart=<绝对路径> serve`、`UMask=0077`、`Restart=on-failure`、`RestartSec=3s`、`KillMode=mixed`、`TimeoutStopSec=70s`、`WantedBy=default.target`。登录自启，不启用 linger。SIGTERM 由服务先执行 [停机次序](0002-architecture.md)，超时后 systemd 清理整个控制组。
-4. 以管理 status 验证运行版本和地址后才报告成功，打印 MCP URL、Token 文件路径和注册命令，禁止打印 Token。失败返回阶段、systemd 诊断位置和当前生效版本。升级失败时恢复安装前的入口、unit 和启停状态，恢复失败也明确列出。已结束会话不能恢复。
+4. 以管理 status 验证运行版本和地址后才报告成功，打印 MCP URL、Token 文件路径和客户端插件安装提示，禁止打印 Token。失败返回阶段、systemd 诊断位置和当前生效版本。升级失败时恢复安装前的入口、unit 和启停状态，恢复失败也明确列出。已结束会话不能恢复。
 5. `restart` 和 `stop` 调用对应用户 unit 命令并检查最终状态。restart 再做 status 检查。`uninstall` disable --now、删除本安装的 unit、入口及受管发布文件、daemon-reload。保留登记、凭据、Token、信任、日志和远端 Worker，列出保留位置。需清除主机凭据时在卸载前执行 host remove。
 
-Codex 注册命令只需运行一次。下列环境变量仅对当前 shell 及子进程生效。新终端启动 Codex 前需重新加载 Token，可将读取文件和 export 的部分放入受信任的启动脚本，或仅为 Codex 启动进程设置。不要将令牌值写进脚本或开启命令跟踪。其他支持 Streamable HTTP 的客户端使用同一地址和 Bearer Token。
+### 客户端插件
+
+按 [README](../README.md#安装客户端插件) 安装用户级插件。两个市场清单都指向 `plugin/`。Codex 使用 `http_headers_helper`，Claude Code 使用 `headersHelper`，由客户端调用 `~/.local/bin/com-forward mcp-headers`。该内部入口要求标准输出为管道或套接字，核实监听者归属、文件权限和令牌格式后，才向客户端返回认证头。客户端随后自行建立 HTTP 连接。客户端配置和插件缓存均无需保存令牌。
+
+本机程序依赖与用户服务一致的 HOME 和 XDG 目录。Codex 的认证命令在缺少 XDG_RUNTIME_DIR 时使用 `/run/user/<uid>`。如果使用自定义目录，请确认客户端向认证命令传递了对应变量。认证失败时先检查 `com-forward status`，不要单独运行认证命令或记录其输出。
+
+卸载客户端插件不会停止服务或释放会话。按需执行对应命令，再重新打开客户端。
 
 ```bash
-export COM_FORWARD_URL=http://127.0.0.1:17836/mcp
-COM_FORWARD_TOKEN="$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/com-forward/token")"
-export COM_FORWARD_TOKEN
-codex mcp add com-forward --url "$COM_FORWARD_URL" \
-  --bearer-token-env-var COM_FORWARD_TOKEN
+codex plugin remove com-forward@com-forward-local
+claude plugin uninstall com-forward@com-forward-local --scope user
 ```
 
 ## 2. CLI 与配置模型

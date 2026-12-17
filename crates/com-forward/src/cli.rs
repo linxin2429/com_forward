@@ -17,6 +17,8 @@ enum Action {
     Install,
     Uninstall,
     Serve,
+    #[command(hide = true)]
+    McpHeaders,
     Status,
     Restart,
     Stop,
@@ -70,6 +72,7 @@ pub fn run() -> Result<()> {
     let paths = Paths::load()?;
     match cli.command {
         Action::Serve => http::serve(paths),
+        Action::McpHeaders => install::mcp_headers(&paths),
         Action::Install => install::install(&paths),
         Action::Uninstall => install::uninstall(&paths),
         Action::Restart => install::lifecycle(&paths, "restart"),

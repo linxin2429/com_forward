@@ -1,0 +1,12 @@
+{
+  "name": "com-forward-local",
+  "interface": { "displayName": "com-forward" },
+  "plugins": [
+    {
+      "name": "com-forward",
+      "source": { "source": "local", "path": "./plugin" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}
