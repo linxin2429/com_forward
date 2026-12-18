@@ -848,6 +848,44 @@ async fn snapshot_storage_limits() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_without_host_covers_all_hosts() {
+    within(async {
+        let f = Fixture::new();
+        let file = f.api.0.paths.config.join("hosts.json");
+        let mut hosts: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        // 夹具只提供 windows Worker，linux 主机在部署阶段失败，用来验证单台失败不影响其他主机
+        let mut broken = hosts["hosts"]["dev"].clone();
+        broken["platform"] = json!("linux-x64");
+        hosts["hosts"]["a-linux"] = broken;
+        fs::write(&file, hosts.to_string()).unwrap();
+        let single = f.api.dispatch("list", json!({"host":"dev"})).await.unwrap();
+        for args in [json!({}), json!({"host":null})] {
+            let v = f.api.dispatch("list", args).await.unwrap();
+            let all = v["hosts"].as_array().unwrap();
+            assert_eq!(all.len(), 2, "{v}");
+            assert_eq!(all[0]["host"], "a-linux");
+            assert!(all[0]["error"]["code"].is_string(), "{v}");
+            assert!(all[0].get("ports").is_none());
+            assert_eq!(all[1], json!({"host":"dev","ports":single["ports"]}));
+        }
+        fs::write(&file, json!({"schema":1,"hosts":{}}).to_string()).unwrap();
+        let v = f.api.dispatch("list", json!({})).await.unwrap();
+        assert_eq!(v, json!({"hosts":[]}));
+        let e = f
+            .api
+            .dispatch("list", json!({"host":"-x"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.code, e.details["field"].clone()),
+            ("INVALID_ARGUMENT", json!("host"))
+        );
+        f.api.0.shutdown().await.unwrap();
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bindings_in_list_and_open() {
     within(async {
         let f = Fixture::new();
@@ -995,6 +1033,9 @@ async fn cli_matches_mcp() {
         // C3：七个工具各经 MCP 和 CLI 执行，stdout 与 MCP 文本一致，退出码符合工具表
         let out = cli(&e, "list", json!({"host":"dev"})).await;
         assert_eq!((out.code, out.stdout.as_deref()), (0, Some(mcp_text(port, "list", json!({"host":"dev"})).await.1.as_str())));
+        let out = cli(&e, "list", json!({})).await;
+        assert_eq!((out.code, out.stdout.as_deref()), (0, Some(mcp_text(port, "list", json!({})).await.1.as_str())));
+        assert_eq!(serde_json::from_str::<Value>(out.stdout.as_deref().unwrap()).unwrap()["hosts"][0]["host"], "dev");
         let out = cli(&e, "open", json!({"host":"dev","port":"COM4","log_mode":"text","profile":"ash"})).await;
         assert_eq!(out.code, 0, "{out:?}");
         let opened: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();

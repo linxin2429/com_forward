@@ -10,7 +10,7 @@ description: 通过 com-forward 串口在嵌入式设备上执行命令、等待
 ## 基本流程
 
 1. `status` 不带参数：查看主机、profile 和已有会话。已有该端口的会话时直接复用 session_id，不要重复打开。
-2. 没有会话时，先 `list {host}` 找端口，再 `open {host, port}`。端口绑定了 profile 时 open 自动使用；敏感交互从打开起传 `log_mode:"off"`。
+2. 没有会话时，先 `list {host}` 找端口（不知道主机时 `list {}` 列出所有主机），再 `open {host, port}`。端口绑定了 profile 时 open 自动使用；敏感交互从打开起传 `log_mode:"off"`。
 3. 执行命令用 `expect`，按 `ok` 和 `summary` 判断，不要自己解析输出里的提示符：
 
 ```json

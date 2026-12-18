@@ -68,20 +68,29 @@ pub enum Parity {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Open {
+    /// 主机别名
     #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"))]
     pub host: String,
+    /// 串口名，如 COM4、/dev/ttyUSB0
     #[schemars(length(min = 1, max = 255))]
     pub port: String,
+    /// 默认 115200
     #[schemars(range(min = 1, max = 4294967295u64))]
     pub baud_rate: Option<u32>,
+    /// 默认 8
     #[schemars(range(min = 5, max = 8))]
     pub data_bits: Option<u8>,
+    /// 默认 none
     pub parity: Option<Parity>,
+    /// 默认 1
     #[schemars(range(min = 1, max = 2))]
     pub stop_bits: Option<u8>,
+    /// 无调用多少分钟后释放，默认 30
     #[schemars(range(min = 1, max = 4294967295u64))]
     pub idle_timeout_min: Option<u32>,
+    /// 收发日志，默认 text
     pub log_mode: Option<Mode>,
+    /// 默认取端口绑定
     #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"))]
     pub profile: Option<String>,
 }
@@ -96,11 +105,16 @@ enum Ending {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Write {
+    /// open 返回的会话 ID
     #[schemars(regex(pattern = r"^s_[0-9a-f]{32}$"))]
     pub session_id: String,
+    /// 要发送的数据，按 encoding 解释
     data: String,
+    /// data 的编码，默认 utf8
     encoding: Option<Encoding>,
+    /// 追加的行尾，默认 none
     line_ending: Option<Ending>,
+    /// 写后等待回复，{} 为默认条件
     wait: Option<Wait>,
 }
 impl Write {
@@ -319,6 +333,46 @@ impl Registry {
             result.insert(port.clone(), item);
         }
         Ok(json!({"ports":result.into_values().collect::<Vec<_>>()}))
+    }
+    /// 并发列出所有已登记主机的串口，按别名排序。单台失败只记在该项的 error 中。
+    pub async fn list_all(self: &Arc<Self>, deadline: Instant) -> Result<Value> {
+        // 每台主机提前 1 秒截止，让超时的主机以 error 返回，而不是让整次调用超时
+        let each = deadline
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or(deadline);
+        let names: Vec<String> = self.paths.hosts().await?.into_keys().collect();
+        let mut joins = tokio::task::JoinSet::new();
+        let mut tasks = HashMap::new();
+        for (index, name) in names.iter().enumerate() {
+            let (r, name) = (self.clone(), name.clone());
+            let task = joins.spawn(async move {
+                timeout_at(each, r.list(name, each))
+                    .await
+                    .unwrap_or_else(|_| Err(Error::timeout("channel")))
+            });
+            tasks.insert(task.id(), index);
+        }
+        let mut results: Vec<Option<Result<Value>>> = names.iter().map(|_| None).collect();
+        while let Some(joined) = joins.join_next_with_id().await {
+            // 单台任务异常同样只记在该主机项中
+            let (id, result) = match joined {
+                Ok((id, r)) => (id, r),
+                Err(e) => (
+                    e.id(),
+                    Err(Error::stage("INTERNAL_ERROR", "channel", "枚举任务异常")),
+                ),
+            };
+            results[tasks[&id]] = Some(result);
+        }
+        let items: Vec<Value> = names
+            .into_iter()
+            .zip(results)
+            .map(|(host, r)| match r.expect("每个任务都已结束") {
+                Ok(v) => json!({"host":host,"ports":v["ports"]}),
+                Err(e) => json!({"host":host,"error":e}),
+            })
+            .collect();
+        Ok(json!({"hosts":items}))
     }
     fn reserve(self: &Arc<Self>, key: Key) -> Result<Reservation> {
         let mut index = self.index.lock().unwrap();

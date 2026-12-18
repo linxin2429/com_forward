@@ -513,7 +513,13 @@ MCP 工具名与 CLI 命令名相同，不加前缀。客户端会按 MCP 服务
 
 Codex 同样按服务名加命名空间，显示为 `mcp__com-forward__status` 形式（按 2026-12-18 探针中 `mcp__sleeper__sleep` 的格式推断）。工具名本身不再说明“串口”，因此每个工具的 description 以“串口”开头。
 
-管理命令只在 CLI 中提供，不作为 MCP 工具：`install`、`uninstall`、`restart`、`stop`、`host add|remove|list`、`profile …`、`config show|set`、`session close`。它们涉及凭据、安装或强制操作，应由人执行。`session close` 是管理员强制关闭，`close` 是普通关闭，二者行为不同。
+管理命令只在 CLI 中提供，不作为 MCP 工具：`install`、`uninstall`、`restart`、`stop`、`host add|remove|list`、`profile …`、`config show|set`、`session list|close`、`console`。它们涉及凭据、安装或强制操作，应由人执行。`session list` 经管理接口列出会话，输出给人看的表格，脚本取会话请用 `status`。`session close` 是管理员强制关闭，`close` 是普通关闭，二者行为不同。`serve` 由 systemd 调用，不在帮助中列出。
+
+### 11.1.1 帮助
+
+- 帮助在命令定义处注册。管理命令用 clap derive，命令和参数的说明写在定义的文档注释上，示例写在 `after_help`。工具命令的说明取工具 description，参数说明取 schema 字段的 description，示例与工具一起在 `http::definitions()` 中注册，只进入 `--help`，不进入 tools/list。
+- 顶层 `com-forward --help` 分“工具命令”和“管理命令”两组列出，工具命令的摘要为 description 的第一句。工具命令的参数帮助标出 schema required 中的必填字段，并排在前面；`--help` 尾部列出示例和该工具的退出码。
+- `com-forward help <命令> [子命令]` 与 `<命令> [子命令] --help` 等价。标题、默认值和可选值为中文，子命令组不再生成英文的 help 子命令。
 
 新增能力先考虑并入上表已有命令的参数；确需新命令时两个入口同时增加，不单独给 MCP 或 CLI 加工具命令。
 
@@ -538,7 +544,7 @@ Codex 同样按服务名加命名空间，显示为 `mcp__com-forward__status` �
 - CLI 与普通 MCP 客户端一样调用本机 `/mcp` 的 `tools/call`，认证方式与插件相同，不新增管理路由。启动时比较 serverInfo 版本与自身版本，不一致时退出码 7，提示重启服务。
 - 单次调用上限与 MCP 相同，为 50 秒，超时后用 `--continue <call_id>` 续等。CLI 不自动续等：自动续等会在服务端之外累计规则和断言状态，相当于第二套实现。
 - CLI 的 HTTP 读超时为服务端单次预算加 15 秒（65 秒），覆盖响应序列化、日志 mark 和调度延迟，保证 `--timeout-ms 50000` 能收到超时结果而不是先断开。
-- stdout 只输出一个 JSON：成功时为 structuredContent，工具错误时为 isError 文本中的 Error JSON，与 MCP 客户端看到的内容逐字节一致。stderr 输出给人看的摘要，摘要沿用结果中的 summary，不另行生成。
+- stdout 只输出一个 JSON：成功时为 structuredContent，工具错误时为 isError 文本中的 Error JSON。stdout 不是终端（管道、重定向、脚本）时与 MCP 客户端看到的内容逐字节一致；是终端时同一 JSON 缩进显示。stderr 输出给人看的摘要，摘要沿用结果中的 summary，不另行生成。INVALID_ARGUMENT 时摘要后附上 details.field 对应的命令行参数（如 `wait.until[0]` 对应 `--wait-until`）和查看帮助的命令。
 - 中断 CLI 进程即断开 HTTP 连接，与 MCP 客户端取消请求的处理相同：未提交的写入取消，已提交的写入照常结算。
 - 退出码按工具分别由结果字段推出，脚本无需解析 JSON 也能分支。错误返回对所有工具相同：
 
@@ -617,7 +623,7 @@ Claude Code 的 Bash 后台命令结束时会唤醒 Agent；Codex 的后台命�
 | R1 | CLI add 非法 profile、并发 add、同名内置、删除仍被绑定的 profile、绑定不存在的 profile、add 名为 `bindings` 的 profile | 校验失败不落盘，无丢失更新，删除和绑定被拒绝；`bindings` profile 不影响绑定文件 |
 | M1' | tools/list 与 initialize | 恰为 §11.1 的七个工具，无 serial_hosts、serial_sessions；描述和 schema 与本文一致；instructions 存在；JSON 大小符合 §7.2 |
 | N0 | 不带 session_id 调用 status，期间设备在输出、另一会话在 expect | 结果顶层含 version、hosts、profiles、sessions；无任何 Tx 帧，不续期会话，不返回 SESSION_BUSY |
-| C1 | 遍历七个工具的 schema | 每个工具都有同名命令，`com-forward --help` 的工具命令恰为这七个，每个字段（含嵌套字段）都有参数，展开后无重名；帮助文本与 description 一致 |
+| C1 | 遍历七个工具的 schema 与全部 CLI 命令 | 每个工具都有同名命令，`com-forward --help` 的工具命令恰为这七个，每个字段（含嵌套字段）都有参数，展开后无重名；帮助文本与 description 一致；每个命令和参数都有中文说明，required 字段标为必填，示例可被解析 |
 | C2 | 同一组参数分别用逐项参数、`--json` 和 MCP 调用 | 服务端收到的 arguments 相同；参数错误时三者返回相同的 INVALID_ARGUMENT 和字段路径 |
 | C3 | 七个工具各经 MCP 和 CLI 执行：正常 close、read 满页未命中、read 实际超时、expect 断言失败与超时、status 部分项失败、E13 | stdout 与 structuredContent 或 Error JSON 逐字节一致（call_id、时间戳除外）；退出码符合 §11.3 的工具表 |
 | C4 | 等待中 kill CLI；`--timeout-ms 50000` 实际超时；服务停止；服务版本与 CLI 不同 | 第一种与 MCP 取消相同，写入、共享读位置和续等状态按 E17 结算；第二种收到退出码 3 而非传输超时；后两者退出码 7 且 stdout 为空 |

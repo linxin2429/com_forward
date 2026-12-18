@@ -79,17 +79,18 @@ claude plugin uninstall com-forward@com-forward --scope user
 | 命令 | 行为 |
 | --- | --- |
 | `host add <alias> --address <addr> --user <user> --platform <platform> --auth <mode> [--port <n>] [--identity-file <path>]` | 只新增，重复别名拒绝。验证、连接检查、提交登记 |
-| `host list` | 离线读快照，输出别名、平台、地址、端口、用户和认证方式，隐藏引用和密码 |
+| `host list` | 离线读快照，输出带表头的对齐表格：别名、平台、地址、端口、用户和认证方式，隐藏引用和密码。没有登记时 stdout 为空，stderr 提示 host add |
 | `host remove <alias>` | 删除登记及其独占的 Secret Service 条目，保留 known_hosts 和用户密钥文件 |
 | `status`、`list`、`open`、`read`、`write`、`expect`、`close` | 工具命令，与同名 MCP 工具相同，经本机 `/mcp` 调用。参数由工具定义生成（`--kebab-case`，`--json` 原样传参），stdout 为结果或 Error JSON，退出码按工具定义，见 [0013 §11](0013-device-automation.md)。调用前确认监听者是本用户的服务，服务版本与 CLI 不一致时退出码 7 |
-| `session close <session_id>` | 访问下述管理接口强制关闭，与普通 `close` 不同 |
+| `session list` | 经管理接口 `GET /admin/v1/sessions` 读取会话，输出带表头的对齐表格：会话 ID、主机、端口、状态、profile、打开时间、最近调用，备注列汇总关闭原因、待续等的 call_id、控制台附着数与接管。不接触设备、不续期。没有会话时 stdout 为空，stderr 给出提示 |
+| `session close <session_id>` | 访问下述管理接口强制关闭，与普通 `close` 不同：不等待进行中的操作，不受控制台附着或接管限制 |
 | `console [<session_id>] [--host <alias> --port <port> [串口参数]] [--read-only] [--from tail\|base\|end] [--show-tx] [--enter cr\|lf\|crlf] [--escape ^X] [--listen 127.0.0.1:<port>]` | 人工控制台，经 `console.sock` 附着到会话，实时显示收发并转发键盘输入，见 [0014](0014-console.md)。退出码 0 为用户断开，1 为连接或附着失败，2 为需要指定会话，3 为会话结束 |
-| `profile list`、`profile show <name>`、`profile check <file>` | 离线读取：列出内置与已登记 profile、digest 和端口绑定（失效的绑定标出），显示内容，校验文件但不登记 |
+| `profile list`、`profile show <name>`、`profile check <file>` | 离线读取：list 先输出 profile 表（名称、digest、说明），再输出端口绑定表（主机、端口、profile、状态，失效的绑定标出），均带表头；show 显示内容；check 校验文件但不登记 |
 | `profile add <file> [--replace]`、`profile remove <name>` | 在 config.lock 下校验并原子写入 `profiles/<name>.json`。同名已存在须加 --replace，不得与内置同名，至多 64 个。删除仍被绑定的 profile 时拒绝 |
-| `profile bind <host> <port> <name>`、`profile unbind <host> <port>` | 在 config.lock 下写 `bindings.json`，记录主机的目标标识。主机删除或改地址后绑定失效，需重新 bind。格式见 [0013 §6.2](0013-device-automation.md) |
+| `profile bind <host> <port> <name>`、`profile unbind <host> <port>` | 在 config.lock 下写 `bindings.json`，记录主机的目标标识。主机删除或改地址后绑定失效，需重新 bind。unbind 在主机仍登记时按平台规范名精确匹配端口（Linux 区分大小写），主机已删除时不区分大小写。格式见 [0013 §6.2](0013-device-automation.md) |
 | `config show` | 离线读取 service.json，输出生效值及来源（service.json 或默认） |
 | `config set --log-quota-mib <n>` | 在 config.lock 下校验并原子写入 service.json，提示执行 restart 后生效 |
-| `serve` | 用户服务前台主进程，运行到停机信号，不再派生服务实例 |
+| `serve` | 用户服务前台主进程，由 systemd 调用，运行到停机信号，不再派生服务实例。不在帮助中列出 |
 
 别名匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,62}`。address 为 IPv4、无方括号的 IPv6 或合法 ASCII DNS 主机名，不接受协议、内嵌用户、端口或选项。端口 1～65535，默认 22。user 为非空用户名，拒绝控制字符和选项注入，带空格用户名作为一个值传递。platform 只取 linux-x64、windows-x64。管理命令成功退出 0，解析或用法错误 2，其他失败 1，诊断写 stderr；工具命令的退出码按工具定义。服务不可达直接报告并提供 unit 状态，不能自行启动第二个服务。
 

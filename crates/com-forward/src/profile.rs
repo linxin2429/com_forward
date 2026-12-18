@@ -604,7 +604,19 @@ pub fn unbind(paths: &Paths, alias: &str, port: &str) -> Result<()> {
     let _lock = paths.lock()?;
     let mut list = bindings(paths)?;
     let before = list.len();
-    list.retain(|b| !(b.host == alias && (b.port == port || b.port.eq_ignore_ascii_case(port))));
+    // 主机仍登记时按平台规范名精确匹配（Linux 区分大小写）；主机已删除时无从得知平台，按不区分大小写匹配
+    let canonical = paths
+        .snapshot()?
+        .hosts
+        .get(alias)
+        .and_then(|h| h.platform.port(port).ok());
+    list.retain(|b| {
+        let same = match &canonical {
+            Some(p) => b.port == *p,
+            None => b.port == port || b.port.eq_ignore_ascii_case(port),
+        };
+        !(b.host == alias && same)
+    });
     ensure!(list.len() < before, "{alias} {port} 没有绑定");
     save_bindings(paths, list)
 }
@@ -706,7 +718,14 @@ mod tests {
             bound(&bindings(&p).unwrap(), "lab", &moved, "/dev/ttyUSB0"),
             Some(Err(()))
         );
+        // Linux 端口名区分大小写：只解除完全相同的端口，大小写不同的不存在时报错
+        bind(&p, "lab", "/dev/ttyusb0", "ash").unwrap();
+        assert!(unbind(&p, "lab", "/dev/TTYUSB0").is_err());
         unbind(&p, "lab", "/dev/ttyUSB0").unwrap();
+        let left = bindings(&p).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].port, "/dev/ttyusb0");
+        unbind(&p, "lab", "/dev/ttyusb0").unwrap();
         remove(&p, "ash").unwrap();
         assert_eq!(all(&p).unwrap().len(), 1);
     }

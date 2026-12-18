@@ -48,6 +48,7 @@ pub struct Status {
     pub label: Option<String>,
     /// previous、标签或 snapshot_id，只返回差异
     pub baseline: Option<String>,
+    /// 对比详略，默认 summary
     pub detail: Option<Detail>,
     /// 临时 profile，通常不填
     pub profile: Option<String>,
