@@ -176,7 +176,21 @@ com-forward console [SESSION_ID]
 
 未自动化：控制台落后超过环容量时的 lost 通知（最小环 1 MiB，模拟 Worker 输出速度下需要数分钟）；其他 uid 连接被拒（需要第二个用户）。
 
-实机验收（需授权的 Windows 主机和 COM 口）：Agent 打开 COM 口并执行带 wait 的命令时，用户在 `ssh -t` 登录的控制台中看到同一输出并能输入；接管后 Agent 收到 CONSOLE_CONTROL；释放后 Agent 继续。
+实机验收（需授权的 Windows 主机和 COM 口）：Agent 打开 COM 口并执行带 wait 的命令时，用户在控制台中看到同一输出并能输入；接管后 Agent 收到 CONSOLE_CONTROL；释放后 Agent 继续。
+
+2026-12-18 在 win-pc 的 COM4（115200，设备停在 `TP-LINK login:`，只发送回车）上验收，服务为本分支 `make package` 产物，Worker 为同包的 Windows 版本：
+
+| 场景 | 结果 |
+| --- | --- |
+| 控制台空闲时 Agent 带 wait 写入 | 匹配 `login:`，console_tx_bytes 为 0，控制台实时看到同一输出 |
+| 控制台刚输入回车后 Agent 写入 | CONSOLE_CONTROL typing，retry_after_ms 约 2.7 秒；回车到达设备 |
+| Agent 等待期间控制台输入 | 结果 console_tx_bytes=1 |
+| 接管后 Agent 写入、关闭；status 总览 | 写入和关闭为 CONSOLE_CONTROL takeover，控制台提示被拒；总览显示 consoles 与 control=takeover |
+| 释放并静默 3 秒后 Agent 写入 | 成功 |
+| 控制台附着时 Agent 关闭；管理关闭 | 关闭为 attached；管理关闭后只读观察者退出码 3 |
+| 转义 q 断开 | 退出码 0，终端设置还原；日志中控制台的 tx 记录带 by=console |
+
+控制台在服务所在主机的伪终端中直接运行，未经 `ssh -t` 远程登录。`ssh -t` 只多了一层终端转发，控制台进程和数据路径相同。
 
 ## 7. 与 0013 设备自动化的关系
 
