@@ -8,7 +8,7 @@ import subprocess
 import sys
 
 PREFIX = bytes.fromhex("00 0a 0d 1a ff 7e 2e 0a 7e 2e")
-HELLO = bytes.fromhex("43 46 57 00 0a 0d 1a ff 00 01")
+HELLO = bytes.fromhex("43 46 57 00 0a 0d 1a ff 00 02")
 SIZE = len(PREFIX) + 65536
 
 
