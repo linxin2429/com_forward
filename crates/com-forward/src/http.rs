@@ -1,5 +1,5 @@
 use crate::{
-    Error, Result,
+    Error, Result, call,
     config::{self, Paths},
     console,
     exec::Expect,
@@ -141,8 +141,28 @@ fn parse<T: DeserializeOwned>(v: Value) -> Result<T> {
 }
 #[derive(Clone)]
 struct Api(Arc<Registry>, bool);
+/// 打开者标识：CLI 工具命令记为 cli，其他客户端为“名称 版本”，取不到 clientInfo 时为 None。
+fn client_name(info: Option<Implementation>) -> Option<String> {
+    let info = info?;
+    if info.name == call::CLIENT {
+        return Some("cli".into());
+    }
+    let text = format!("{} {}", info.name, info.version);
+    let text: String = text.chars().filter(|c| !c.is_control()).take(80).collect();
+    (!info.name.trim().is_empty()).then(|| text.trim().to_owned())
+}
 impl Api {
+    #[cfg(test)]
     async fn dispatch(&self, name: &str, args: Value) -> Result<Value> {
+        self.dispatch_from(name, args, None).await
+    }
+    /// client 为请求携带的客户端标识，只用于记录会话的打开者。
+    async fn dispatch_from(
+        &self,
+        name: &str,
+        args: Value,
+        client: Option<String>,
+    ) -> Result<Value> {
         let start = Instant::now();
         let deadline = start + BUDGET;
         let r = &self.0;
@@ -167,7 +187,7 @@ impl Api {
                 _=r.stopping.cancelled()=>Err(stopping()),
                 result=timeout_at(deadline,async{
                     if name=="list"{r.list(parse::<Host>(args)?.host,deadline).await}
-                    else{r.open(parse(args)?,deadline).await}
+                    else{r.open(parse(args)?,deadline,client).await}
                 })=>result.map_err(|_|Error::timeout("channel"))?
             },
             "read" => {
@@ -267,10 +287,12 @@ impl ServerHandler for Api {
         }
         let args = Value::Object(request.arguments.unwrap_or_default());
         let start = Instant::now();
+        // 无状态模式下 tools/call 没有握手信息，只能取请求 _meta 中的 clientInfo
+        let client = client_name(ctx.meta.client_info());
         let result = tokio::select! {
             biased;
             _=ctx.ct.cancelled()=>return Err(ErrorData::internal_error("请求已取消",None)),
-            value=self.dispatch(&request.name,args)=>value
+            value=self.dispatch_from(&request.name,args,client)=>value
         };
         if self.1 {
             eprintln!(

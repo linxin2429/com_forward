@@ -15,6 +15,8 @@ use std::{
 pub const READ_TIMEOUT: Duration = Duration::from_secs(CALL_BUDGET.as_secs() + 15);
 const PROTOCOL: &str = "2025-06-18";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// CLI 工具命令的 clientInfo 名称，服务据此把打开者记为 cli。
+pub const CLIENT: &str = "com-forward-cli";
 
 /// 参数值如何转换为 JSON。
 #[derive(Clone, Debug, PartialEq)]
@@ -464,7 +466,8 @@ fn error_code(code: &str) -> i32 {
 }
 /// 检查服务版本后调用工具。
 pub fn invoke(e: &Endpoint, tool: &str, args: Value) -> Outcome {
-    let init = json!({"protocolVersion":PROTOCOL,"capabilities":{},"clientInfo":{"name":"com-forward-cli","version":VERSION}});
+    let client = json!({"name":CLIENT,"version":VERSION});
+    let init = json!({"protocolVersion":PROTOCOL,"capabilities":{},"clientInfo":client});
     let info = match post(e, 1, "initialize", init) {
         Ok(v) => v,
         Err(m) => return unreachable(m),
@@ -476,7 +479,10 @@ pub fn invoke(e: &Endpoint, tool: &str, args: Value) -> Outcome {
             e.version
         ));
     }
-    let result = match post(e, 2, "tools/call", json!({"name":tool,"arguments":args})) {
+    // 无状态服务的 tools/call 看不到握手，clientInfo 随请求 _meta 再带一次
+    let params =
+        json!({"name":tool,"arguments":args,"_meta":{"io.modelcontextprotocol/clientInfo":client}});
+    let result = match post(e, 2, "tools/call", params) {
         Ok(v) => v,
         Err(m) => return unreachable(m),
     };

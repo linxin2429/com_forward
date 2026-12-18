@@ -1246,3 +1246,82 @@ async fn line_timestamps() {
     })
     .await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn purpose_and_attach() {
+    within(async {
+        let f = Fixture::new();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let app = router(f.api.0.clone(), "test-only".into(), port);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // REQ-10：A 带 purpose 打开，打开者取自请求 _meta 的 clientInfo
+        let meta = json!({"io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"2.1"}});
+        let open = |args: Value| {
+            rpc(port, "tools/call", json!({"name":"open","arguments":args,"_meta":meta}))
+        };
+        let a = open(json!({"host":"dev","port":"COM4","log_mode":"off","purpose":"复现 bug 12345：WAN 断线"})).await;
+        let id = a["structuredContent"]["session_id"].as_str().unwrap().to_owned();
+        // B 打开同一端口：PORT_BUSY 中有 A 的用途、打开者和最近操作
+        let b = open(json!({"host":"dev","port":"COM4","log_mode":"off"})).await;
+        let e: Value = serde_json::from_str(b["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(e["code"], "PORT_BUSY", "{e}");
+        let d = &e["details"];
+        assert_eq!(
+            (d["session_id"].as_str(), d["purpose"].clone(), d["opened_by"].clone(), d["last_operation"].clone()),
+            (Some(id.as_str()), json!(["复现 bug 12345：WAN 断线"]), json!("claude-code 2.1"), json!("open")),
+            "{d}"
+        );
+        assert!(d["last_call_at"].is_string());
+        // B 用 attach 拿到 A 的会话，用途记录有两条；串口参数以现有会话为准
+        let b = call(port, "open", json!({"host":"dev","port":"com4","attach":true,"purpose":"B：抓取日志","baud_rate":9600})).await;
+        assert_eq!((b["session_id"].as_str(), b["attached"].clone()), (Some(id.as_str()), json!(true)), "{b}");
+        let s = &call(port, "status", json!({})).await["sessions"][0];
+        assert_eq!(s["purpose"], json!(["复现 bug 12345：WAN 断线", "B：抓取日志"]), "{s}");
+        assert_eq!((s["opened_by"].clone(), s["last_operation"].clone()), (json!("claude-code 2.1"), json!("open")));
+        // 至多 4 条，首条保留
+        for i in 0..3 {
+            call(port, "open", json!({"host":"dev","port":"COM4","attach":true,"purpose":format!("第 {i} 次")})).await;
+        }
+        let s = &call(port, "status", json!({})).await["sessions"][0];
+        assert_eq!(s["purpose"], json!(["复现 bug 12345：WAN 断线", "第 0 次", "第 1 次", "第 2 次"]));
+        // attach 不带 purpose 时记录不变；用途须为 1～200 字符的单行
+        call(port, "open", json!({"host":"dev","port":"COM4","attach":true})).await;
+        assert_eq!(call(port, "status", json!({})).await["sessions"][0]["purpose"].as_array().unwrap().len(), 4);
+        for bad in [json!("a\nb"), json!(""), json!("x".repeat(201))] {
+            let e = call(port, "open", json!({"host":"dev","port":"COM3","purpose":bad})).await;
+            assert_eq!((e["code"].clone(), e["details"]["field"].clone()), (json!("INVALID_ARGUMENT"), json!("purpose")));
+        }
+        // SESSION_BUSY 同样说明会话属于谁
+        let s = f.api.0.get(&id).unwrap();
+        let waiting = tokio::spawn({
+            let s = s.clone();
+            async move { s.read(None, serde_json::from_value(json!({"until":["never"],"timeout_ms":1500})).unwrap(), Instant::now()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let e = call(port, "write", json!({"session_id":id,"data":"x"})).await;
+        assert_eq!((e["code"].clone(), e["details"]["operation"].clone()), (json!("SESSION_BUSY"), json!("read")), "{e}");
+        assert_eq!((e["details"]["opened_by"].clone(), e["details"]["purpose"][0].clone()), (json!("claude-code 2.1"), json!("复现 bug 12345：WAN 断线")));
+        waiting.await.unwrap().unwrap();
+        assert_eq!(call(port, "status", json!({})).await["sessions"][0]["last_operation"], "read");
+        // CLI 打开记为 cli；没有 attach 的端口按普通 open 处理；不传 purpose 时相关字段省略
+        let e = endpoint(port, env!("CARGO_PKG_VERSION"));
+        let out = cli(&e, "open", json!({"host":"dev","port":"COM3","log_mode":"off","attach":true})).await;
+        assert_eq!(out.code, 0, "{out:?}");
+        let opened: Value = serde_json::from_str(out.stdout.as_deref().unwrap()).unwrap();
+        assert!(opened.get("attached").is_none());
+        let plain = f.open("COM1").await.unwrap();
+        for s in call(port, "status", json!({})).await["sessions"].as_array().unwrap() {
+            if s["session_id"] == opened["session_id"] {
+                assert_eq!(s["opened_by"], "cli");
+                assert!(s.get("purpose").is_none());
+            }
+            if s["session_id"] == plain["session_id"] {
+                assert!(s.get("opened_by").is_none() && s.get("purpose").is_none(), "{s}");
+            }
+        }
+        f.api.0.shutdown().await.unwrap();
+        server.abort();
+    })
+    .await
+}

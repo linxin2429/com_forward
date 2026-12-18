@@ -84,6 +84,41 @@ pub struct Open {
     pub log_mode: Option<Mode>,
     #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"))]
     pub profile: Option<String>,
+    /// 本会话的用途，单行，显示给其他 Agent 和人
+    #[schemars(length(min = 1, max = 200))]
+    pub purpose: Option<String>,
+    /// 端口已有本服务的会话时直接返回它，串口参数以现有会话为准
+    pub attach: Option<bool>,
+}
+// 用途记录上限：首条保留，其余淘汰最早的追加项
+const PURPOSES: usize = 4;
+fn purpose_ok(s: &str) -> bool {
+    (1..=200).contains(&s.chars().count()) && !s.contains(char::is_control) && !s.trim().is_empty()
+}
+/// 会话归属提示：打开者与用途记录，不做认证和强制。
+#[derive(Default)]
+struct Owner {
+    opened_by: Option<String>,
+    purposes: Vec<String>,
+}
+impl Owner {
+    fn add(&mut self, purpose: Option<String>) {
+        if let Some(p) = purpose {
+            if self.purposes.len() >= PURPOSES {
+                self.purposes.remove(1);
+            }
+            self.purposes.push(p)
+        }
+    }
+    /// 写入会话信息或错误详情，缺失的字段省略。
+    fn fill(&self, v: &mut Value) {
+        if !self.purposes.is_empty() {
+            v["purpose"] = json!(self.purposes)
+        }
+        if let Some(by) = &self.opened_by {
+            v["opened_by"] = json!(by)
+        }
+    }
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -324,7 +359,10 @@ impl Registry {
         let mut index = self.index.lock().unwrap();
         if let Some(id) = index.ports.get(&key) {
             let details = if let Some(session) = index.sessions.get(id) {
-                json!({"owner":"service","session_id":id,"last_call_at":session.core.lock().unwrap().last_call})
+                let c = session.core.lock().unwrap();
+                let mut v = json!({"owner":"service","session_id":id,"last_call_at":c.last_call,"last_operation":c.op.0});
+                c.owner.fill(&mut v);
+                v
             } else {
                 json!({"owner":"opening"})
             };
@@ -343,9 +381,28 @@ impl Registry {
             id,
         })
     }
-    pub async fn open(self: &Arc<Self>, args: Open, deadline: Instant) -> Result<Value> {
+    /// 端口上仍可使用的本服务会话。
+    fn existing(&self, host: &str, port: &str) -> Option<Arc<Session>> {
+        let index = self.index.lock().unwrap();
+        let s = index
+            .ports
+            .get(&(host.to_owned(), port.to_owned()))
+            .and_then(|id| index.sessions.get(id))?;
+        let c = s.core.lock().unwrap();
+        (c.reason.is_none() && !c.closing).then(|| s.clone())
+    }
+    /// by 为打开者：MCP 请求的 clientInfo、cli 或 console，取不到时为 None。
+    pub async fn open(
+        self: &Arc<Self>,
+        args: Open,
+        deadline: Instant,
+        by: Option<String>,
+    ) -> Result<Value> {
         let host = self.host(&args.host).await?;
         let port = host.platform.port(&args.port)?;
+        if args.purpose.as_deref().is_some_and(|p| !purpose_ok(p)) {
+            return Err(Error::field("purpose"));
+        }
         let parity = args.parity.unwrap_or_default();
         let settings = Settings {
             port: port.clone(),
@@ -372,6 +429,17 @@ impl Registry {
         let idle = Duration::from_secs(args.idle_timeout_min.unwrap_or(30) as u64 * 60);
         if idle.is_zero() || Instant::now().checked_add(idle).is_none() {
             return Err(Error::field("idle_timeout_min"));
+        }
+        // 附着到已有会话：串口参数、日志模式和 profile 以现有会话为准，用途追加到记录
+        if args.attach == Some(true)
+            && let Some(s) = self.existing(&args.host, &port)
+        {
+            let mut c = s.core.lock().unwrap();
+            c.owner.add(args.purpose);
+            c.touch();
+            return Ok(
+                json!({"session_id":s.id,"log_path":s.path,"profile":s.profile,"attached":true}),
+            );
         }
         // 未指定时取端口绑定；不存在或校验失败时不占用端口
         let profile_name = match args.profile {
@@ -444,6 +512,10 @@ impl Registry {
                 waiting: None,
                 memory: Memory::default(),
                 console: Console::default(),
+                owner: Owner {
+                    opened_by: by,
+                    purposes: args.purpose.into_iter().collect(),
+                },
             }),
             changed: watch::channel(()).0,
             closed: watch::channel(None).0,
@@ -496,7 +568,7 @@ impl Registry {
         if let Some(s) = existing {
             return Ok((s, true));
         }
-        let v = self.open(args, deadline).await?;
+        let v = self.open(args, deadline, Some("console".into())).await?;
         Ok((self.get(v["session_id"].as_str().unwrap())?, false))
     }
     /// 未指定会话时：恰有一个 open 会话则返回它，否则返回全部会话的简要信息供用户选择。
@@ -572,6 +644,8 @@ pub(crate) struct Core {
     pub memory: Memory,
     /// 人工控制台的附着与仲裁状态
     console: Console,
+    /// 打开者与用途记录
+    owner: Owner,
 }
 impl Core {
     pub fn touch(&mut self) {
@@ -696,8 +770,9 @@ pub struct Ack {
     pub ts: i64,
 }
 fn busy(c: &Core) -> Error {
-    Error::new("SESSION_BUSY", "会话有操作正在执行")
-        .with(json!({"operation":c.op.0,"since":c.op.1}))
+    let mut details = json!({"operation":c.op.0,"since":c.op.1,"last_call_at":c.last_call});
+    c.owner.fill(&mut details);
+    Error::new("SESSION_BUSY", "会话有操作正在执行").with(details)
 }
 fn closed(reason: &Error) -> Error {
     Error::new("SESSION_CLOSED", "会话已断开").with(json!({"reason":reason}))
@@ -717,10 +792,11 @@ impl Session {
         let mut v = json!({
             "session_id":self.id,"host":self.host,"port":self.settings.port,
             "state":if c.reason.is_some(){"closed"}else{"open"},
-            "opened_at":self.opened,"last_call_at":c.last_call,
+            "opened_at":self.opened,"last_call_at":c.last_call,"last_operation":c.op.0,
             "base_cursor":c.ring.base(),"read_cursor":c.ring.position,"end_cursor":c.ring.end,
             "log_path":self.path,"profile":self.profile
         });
+        c.owner.fill(&mut v);
         if let Some(reason) = &c.reason {
             v["reason"] = json!(reason)
         }

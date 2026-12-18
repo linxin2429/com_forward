@@ -53,7 +53,7 @@
 ## 阶段与验收
 
 - [x] REQ-11：时间索引（同步淘汰、内存上限）、行首游标、expect 参数与结果字段、0003/0004/0013 与 skill。`rx::time_index`、`expect::line_positions_and_timestamps`、`line_timestamps`（已知间隔、跨帧、断言一致、只等待零点、continue 拒绝参数）通过。
-- [ ] REQ-10：purpose、attach、opened_by，PORT_BUSY、SESSION_BUSY、status、控制台横幅，skill。
+- [x] REQ-10：purpose、attach、opened_by（请求 `_meta` 的 clientInfo，CLI 工具命令在 `_meta` 中携带），PORT_BUSY、SESSION_BUSY、status 的 last_operation 与用途，控制台横幅，0003/0014 与 skill。`purpose_and_attach`（PORT_BUSY 详情、attach 两条记录、4 条上限、非法用途、SESSION_BUSY、CLI 记为 cli、不传时省略）与 `owner_banner` 通过。Claude Code、Codex 是否在 tools/call 的 `_meta` 中携带 clientInfo 未实测，不携带时没有 opened_by。
 - [ ] REQ-06：observe、from、续等状态上限与回收、observers、next 与后台循环，CLI 文本或数字参数。
 - [ ] REQ-03：协议 v2 与测试向量、Worker 元数据、devices.json、CLI device、open/list/status，兼容绑定。
 - [ ] REQ-01：respond 规则、口令拦截、调用内发送、结果与日志、continue 恢复次数，模拟倒数验收。

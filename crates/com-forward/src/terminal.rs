@@ -212,6 +212,27 @@ fn error_text(e: &Value) -> String {
     }
     text
 }
+/// 附着到已有会话时横幅中的归属说明：打开者、用途与最近的操作。
+fn owner_note(session: &Value) -> String {
+    let mut parts = vec![];
+    if let Some(by) = session["opened_by"].as_str() {
+        parts.push(format!("由 {by} 打开"));
+    }
+    if let Some(list) = session["purpose"].as_array() {
+        let all: Vec<_> = list.iter().filter_map(Value::as_str).collect();
+        parts.push(format!("用途：{}", all.join("；")));
+    }
+    if let (Some(op), Some(at)) = (
+        session["last_operation"].as_str(),
+        session["last_call_at"].as_str(),
+    ) {
+        parts.push(format!("最近操作 {op}（{at}）"));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("{}。", parts.join("，"))
+}
 fn attach(paths: &Paths, args: Console) -> Result<i32> {
     let escape = escape_byte(&args.escape)?;
     if let Some(addr) = args.listen {
@@ -298,6 +319,8 @@ fn attach(paths: &Paths, args: Console) -> Result<i32> {
         );
         if v["existing"] == false {
             banner.push_str("本控制台打开了该端口。");
+        } else {
+            banner.push_str(&owner_note(session));
         }
         if let Some(path) = session["log_path"].as_str() {
             banner.push_str(&format!("键盘输入会写入日志 {path}。"));
@@ -624,6 +647,16 @@ mod tests {
         out
     }
 
+    #[test]
+    fn owner_banner() {
+        // REQ-10：附着横幅说明会话属于谁；没有记录时不加内容
+        let s = json!({"opened_by":"cli","purpose":["复现 bug","抓日志"],"last_operation":"expect","last_call_at":"2026-12-18T08:00:00.000Z"});
+        assert_eq!(
+            owner_note(&s),
+            "由 cli 打开，用途：复现 bug；抓日志，最近操作 expect（2026-12-18T08:00:00.000Z）。"
+        );
+        assert_eq!(owner_note(&json!({})), "");
+    }
     #[test]
     fn escape_parsing() {
         assert_eq!(escape_byte("^]").unwrap(), 0x1d);
