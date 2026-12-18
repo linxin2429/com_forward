@@ -51,10 +51,18 @@ python3 -I tests/client_timeout.py 17899 events.jsonl
 | Claude Code 2.1.352 | 2、55、58 秒 | 62、65、125、310、610 秒均在约 60 秒时返回 “The operation timed out.” |
 | Claude Code 2.1.352，`MCP_TOOL_TIMEOUT=200000` | 125 秒 | 无 |
 | Codex CLI 0.178.0 | 2、45、55、65、125 秒 | 310 秒在 300 秒时返回 “timed out awaiting tools/call after 300s” |
+| Codex CLI 0.178.0，`tool_timeout_sec=600` | 400 秒 | 无 |
 
-- Claude Code 的默认截断点在 58～62 秒之间，可由环境变量放宽。Codex 默认 300 秒。
-- 两个客户端超时都未发送 `notifications/cancelled`。服务端 sleep 照常结束，回写时才发现连接已断开。对 com-forward 而言，超过客户端上限的读取会在服务端照常提交并移动共享读位置，但结果无人接收。
-- 因此 50 秒预算按 Claude Code 默认值留 10 秒余量，保持不变。用户放宽客户端超时不能使服务延长单次等待，长等待由调用方分次续读。
+第二组让探针以 SSE 响应，等待期间每 10 秒发送一次 `notifications/progress`。两个客户端都在 tools/call 中携带 progressToken 并能接收进度。
+
+| 客户端（默认配置） | 带进度的结果 |
+| --- | --- |
+| Claude Code 2.1.352 | 125 秒、610 秒均成功，进度通知会重置超时 |
+| Codex CLI 0.178.0 | 400 秒仍在 300 秒时超时，进度不延长总时限。超时时发送了 `notifications/cancelled` 并断开，探针在下一次进度写出时（310 秒）发现 |
+
+- 不带进度时，Claude Code 默认截断点在 58～62 秒之间，可由 `MCP_TOOL_TIMEOUT` 放宽。Codex 默认总时限 300 秒，可由 `tool_timeout_sec` 放宽，不受进度影响。
+- 非流式响应时，两个客户端超时都未发送 `notifications/cancelled`，探针的 sleep 照常结束，回写时才发现连接已断开。流式响应时，服务在下一次发送进度时即可发现客户端已放弃。
+- 现行 50 秒预算按 Claude Code 不带进度的默认值留 10 秒余量。带进度的长等待尚未实现。
 
 ## 性能采样
 

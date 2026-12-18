@@ -3,7 +3,8 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# 最小 Streamable HTTP MCP 服务，只提供 sleep 工具，用于测量客户端工具调用超时。
+# 最小 Streamable HTTP MCP 服务，只提供 sleep 工具，用于测量客户端工具调用超时，
+# 以及等待期间的进度通知能否让客户端延长超时。
 # 用法：python3 -I tests/client_timeout.py <端口> <事件日志.jsonl>
 PORT = int(sys.argv[1])
 EVENTS = open(sys.argv[2], "a", buffering=1)
@@ -12,7 +13,10 @@ TOOL = {
     "description": "等待指定秒数后返回实际耗时，用于测量客户端工具调用超时。",
     "inputSchema": {
         "type": "object",
-        "properties": {"seconds": {"type": "integer", "minimum": 1, "maximum": 900}},
+        "properties": {
+            "seconds": {"type": "integer", "minimum": 1, "maximum": 900},
+            "progress_every": {"type": "integer", "minimum": 0, "maximum": 60},
+        },
         "required": ["seconds"],
         "additionalProperties": False,
     },
@@ -39,6 +43,37 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
         self.wfile.flush()
+
+    def stream(self, rid, seconds, every, token):
+        # 以 SSE 响应，每 every 秒发一次进度通知，最后发结果。连接按关闭定界。
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        start = time.monotonic()
+
+        def send(message):
+            self.wfile.write(b"event: message\ndata: " + json.dumps(message).encode() + b"\n\n")
+            self.wfile.flush()
+
+        try:
+            while (elapsed := time.monotonic() - start) < seconds:
+                time.sleep(min(every, seconds - elapsed))
+                done = round(time.monotonic() - start, 1)
+                if done < seconds:
+                    send({"jsonrpc": "2.0", "method": "notifications/progress",
+                          "params": {"progressToken": token, "progress": done, "total": seconds,
+                                     "message": f"已等待 {done} 秒"}})
+            text = json.dumps({"slept_seconds": round(time.monotonic() - start, 3)})
+            send({"jsonrpc": "2.0", "id": rid,
+                  "result": {"content": [{"type": "text", "text": text}], "isError": False}})
+            record(event="call_end", id=rid, seconds=seconds, delivered=True)
+        except OSError as e:
+            # 写失败的时刻即客户端放弃等待的上界
+            record(event="call_end", id=rid, seconds=seconds, delivered=False,
+                   after=round(time.monotonic() - start, 1), error=type(e).__name__)
 
     def do_GET(self):
         self.reply(405)
@@ -67,7 +102,11 @@ class Handler(BaseHTTPRequestHandler):
             result = {}
         elif method == "tools/call":
             seconds = msg["params"]["arguments"]["seconds"]
-            record(event="call_start", id=rid, seconds=seconds, agent=agent)
+            every = msg["params"]["arguments"].get("progress_every", 0)
+            token = msg["params"].get("_meta", {}).get("progressToken")
+            record(event="call_start", id=rid, seconds=seconds, every=every, token=token, agent=agent)
+            if every and token is not None and "text/event-stream" in self.headers.get("Accept", ""):
+                return self.stream(rid, seconds, every, token)
             start = time.monotonic()
             time.sleep(seconds)
             elapsed = round(time.monotonic() - start, 3)
