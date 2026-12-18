@@ -219,6 +219,8 @@ pub enum Prompt {
     Literal(String),
     /// 尚未学习，按候选规则识别
     Learn,
+    /// 旁观：不识别提示符，提示符不结束等待
+    Never,
 }
 #[derive(Clone, Debug)]
 pub struct Rules {
@@ -263,6 +265,7 @@ impl Rules {
             Prompt::Learn => {
                 (learnable(tail) && self.not_ready(tail).is_none()).then(|| Some(tail.to_owned()))
             }
+            Prompt::Never => None,
         }
     }
 }

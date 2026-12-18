@@ -150,6 +150,7 @@ Agent 传入的模式默认为**区分大小写的子串**。以 `re:` 开头时
 | max_output_bytes | 4096～262144，默认 16384，数组时为各步合计 |
 | prompt / profile | 临时覆盖，通常不填 |
 | timestamps | true 时 output 每行前加 `[+秒.毫秒] ` 到达时间，见 §4.5。continue、interrupt 沿用原调用的设置 |
+| observe / from | 旁观等待，不占用会话，见 §4.6。from 为旁观起点：`now`（默认）、`unread` 或游标数值 |
 
 不提供编码、行尾、游标、稳定期、回显开关等参数。需要时在 profile 中设置，或改用 read、write。
 
@@ -229,6 +230,7 @@ sequenceDiagram
 | raw | `cursor`、`next_cursor`，有覆盖、跳过或保留时再给 lost_bytes、skipped_bytes、pending_bytes。需要原始字节时交给 read |
 | state / reason | 会话 closed 时给出 |
 | time_source / timestamps_unknown | 带 timestamps 时给出 `time_source:"worker"`；有无法确定时间的行时给出其行数 |
+| observed | 旁观调用时为 true，此时不给 device_ready（§4.6） |
 
 next 的生成规则：
 
@@ -237,6 +239,7 @@ next 的生成规则：
 | 超时且设备仍在输出 | `{continue:"<call_id>"}`：继续等待；`{interrupt:"<call_id>"}`：中断当前命令 |
 | 超时且设备静默 | 同上两项，顺序相反 |
 | 超时（以上两种之后追加） | `{shell}`：用安装路径和本会话 ID 生成的续等循环，原样可运行 |
+| 旁观超时 | `{observe:true, continue:"<call_id>"}`，再追加带 `--observe` 的续等循环；没有 interrupt |
 | continuation | `{interrupt:true}`：退出续行（执行已结束，无续等状态） |
 | exit_code_unknown | 无。summary 建议去掉行尾注释或用 `exit_code:false` 并以 expect 断言 |
 | data_lost | 无。summary 说明丢失量，建议重新执行或缩短调用间隔 |
@@ -252,6 +255,18 @@ next 的生成规则：
 - 带命令时每步分别以该步命令写入确认中的 Worker 时间戳（首次写调用前）为零点。只等待时以调用开始的时刻为零点，按最近一帧“Worker 时间减本机收到时间”换算到 Worker 时钟，换算含 SSH 单向时延，零点可能偏早几到几十毫秒；会话尚未收到过数据时取第一行的时间。调用前已到达的未读数据可能为负值。continue 沿用原调用的零点。
 - 前缀格式为 `[+秒.毫秒] `，负值为 `[-…]`，索引中已没有对应项的行为 `[+?] `，并在结果中给出 `timestamps_unknown`。前缀只加在输出上，不参与 expect、reject、until 和提示符匹配，判定结果与不带时间戳时相同。
 - 时间来源为 Worker 时钟（`time_source:"worker"`）。Worker 在串口读返回时取时间，精度受 USB 串口芯片的延迟计时器和驱动读取粒度影响，通常在几到几十毫秒，不承诺毫秒级绝对精度。read 返回原始字节，不加时间戳。
+
+### 4.6 旁观等待
+
+`observe:true` 用于“出现 panic 就通知我”这类不需要独占设备的等待。旁观调用期间，其他 Agent、CLI 和控制台照常读写该会话。
+
+- 不取操作许可，不移动共享读位置，不使命令的续等状态失效，不发送任何字节（包括就绪检查的行尾）。只能与 until、expect、reject、timeout_ms、max_output_bytes、timestamps、profile、from 同用；带 command、interrupt、prompt、exit_code 时返回 INVALID_ARGUMENT，不发送任何字节。
+- 从私有游标扫描接收环，起点由 from 决定：`now` 为调用时的接收尾，`unread` 为共享读位置，数值为指定游标（不能大于 end_cursor）。
+- 规则为 until、expect、reject 和 profile 的告警，提示符和续行不结束旁观。结束条件只有 until、告警、超时、断开和数据丢失。命中 until 且断言满足时 ok=true；不带 until 时只能以告警、超时或断开结束，ok 为 false。
+- 超时后服务保存旁观续等状态，`{observe:true, continue:"<call_id>"}` 从上次的私有游标续等，规则和已命中的断言沿用原调用，不接受 until 等规则参数和 from。旁观续等状态与命令的续等状态分开保存，互不影响。每个会话的进行中旁观调用与旁观续等状态合计至多 8 份，第 9 份返回 RESOURCE_LIMIT（resource=observers）。10 分钟未使用的状态被回收。续等调用被取消时状态放回。
+- 结果结构与只等待的 expect 相同，另给 `observed:true`，不给 device_ready。私有游标落后于接收环起点时 ended_by=data_lost，给出 `incomplete:{lost_bytes}`，ok=false，状态不保存。raw 照常给出游标，但不提交共享读位置。
+- 超时时 next 给出 `{observe:true, continue}` 与带 `--observe` 的后台续等循环（§11.4）。
+- 旁观调用进行期间续期会话的空闲计时，会话不会因空闲到期；status 会话信息给出 `observers`（进行中的旁观调用数）。后台循环两轮之间的间隔很短，空闲计时从每轮结束时重新开始。
 
 ## 5. status
 
@@ -538,6 +553,7 @@ Codex 同样按服务名加命名空间，显示为 `mcp__com-forward__status` �
 | 数组重复传参，单个值等同只含一项的数组 | `command: ["a", "b"]` | `--command a --command b` |
 | 布尔字段：只写参数名为 true，false 须显式写出 | `interrupt: true`、`exit_code: false` | `--interrupt`、`--exit-code=false` |
 | 字符串或布尔二选一的字段：带值为字符串，不带值为 true | `continue: "x_…"`、`interrupt: "x_…"` | `--continue x_…`、`--interrupt x_…` |
+| 字符串或数字二选一的字段：能解析为非负整数时为数字，否则为字符串 | `from: "unread"`、`from: 4096` | `--from unread`、`--from 4096` |
 | 原样传入参数对象，与逐项参数互斥 | 整个 arguments | `--json '{...}'`，`--json -` 从 stdin 读取 |
 
 - 每个工具都有对应命令，每个 schema 字段都有对应参数，不设别名或 CLI 专用参数。`exec`、`wait` 不另起命令：发命令并等待、只等待都用 `expect`，区别只在是否给 `--command`。
@@ -592,7 +608,7 @@ Claude Code 的 Bash 后台命令结束时会唤醒 Agent；Codex 的后台命�
 
 每轮调用结束时释放操作许可，两轮之间其他调用可以进入。其间的写入、新的 expect 或设备状态采集会使续等状态失效或被替换，下一轮因 call_id 不一致返回 INVALID_ARGUMENT（退出码 2），不发送任何字节，循环随之结束。
 
-`expect` 只等待时同样持有操作许可并移动共享读位置。后台等待期间，其他调用对该会话返回 SESSION_BUSY（operation=expect），适合等启动、等升级完成这类无需同时操作设备的场景。需要旁观输出而不占用会话的等待应由服务端提供，与 [0014](0014-console.md) 的只读查看一并设计，两个入口同时获得。
+`expect` 只等待时同样持有操作许可并移动共享读位置。后台等待期间，其他调用对该会话返回 SESSION_BUSY（operation=expect），适合等启动、等升级完成这类无需同时操作设备的场景。等待期间还要操作设备时用旁观等待（§4.6）：超时结果的 next 给出带 `--observe` 的同一循环，每轮不占用会话，其他调用照常进行，旁观续等状态也不会因其他写入失效。
 
 ## 12. 验收用例
 

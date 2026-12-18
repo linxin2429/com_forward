@@ -26,6 +26,8 @@ enum Kind {
     Bool,
     /// 带值为字符串，不带值为 true
     TextOrBool,
+    /// 能按数字解析时为数字，否则为字符串
+    TextOrNumber,
     /// 单个值为字符串，多个值为数组
     TextOrList,
     List(Box<Kind>),
@@ -118,6 +120,7 @@ fn scalar(types: &BTreeSet<&str>) -> Kind {
         ["number"] => Kind::Number,
         ["boolean"] => Kind::Bool,
         ["boolean", "string"] => Kind::TextOrBool,
+        ["number", "string"] => Kind::TextOrNumber,
         _ => Kind::Json,
     }
 }
@@ -232,7 +235,9 @@ fn arg(f: &Field) -> Arg {
             .action(ArgAction::Append)
             .num_args(1)
             .allow_hyphen_values(true),
-        Kind::Text | Kind::Number | Kind::Json => a.num_args(1).allow_hyphen_values(true),
+        Kind::Text | Kind::Number | Kind::TextOrNumber | Kind::Json => {
+            a.num_args(1).allow_hyphen_values(true)
+        }
     }
 }
 /// 七个工具的同名子命令，帮助文本取自工具定义。
@@ -271,6 +276,7 @@ fn convert(kind: &Kind, s: &str) -> Value {
             .ok()
             .filter(|v| *kind == Kind::Json || v.is_number())
             .unwrap_or_else(|| json!(s)),
+        Kind::TextOrNumber => s.parse::<u64>().map_or_else(|_| json!(s), |n| json!(n)),
         Kind::List(item) => convert(item, s),
         Kind::TextOrList | Kind::Object => json!(s),
     }
@@ -604,6 +610,8 @@ mod tests {
             ("timeout-ms", Kind::Number),
             ("until", Kind::List(Box::new(Kind::Text))),
             ("continue", Kind::Text),
+            ("observe", Kind::Bool),
+            ("from", Kind::TextOrNumber),
         ] {
             assert!(
                 kinds.contains(&(id.to_owned(), kind.clone())),
@@ -661,6 +669,16 @@ mod tests {
                 "expect",
                 vec!["--session-id", &id, "--interrupt", "x_1", "--exit-code"],
                 json!({"session_id":id,"interrupt":"x_1","exit_code":true}),
+            ),
+            (
+                "expect",
+                vec!["--session-id", &id, "--observe", "--from", "unread"],
+                json!({"session_id":id,"observe":true,"from":"unread"}),
+            ),
+            (
+                "expect",
+                vec!["--session-id", &id, "--observe", "--from", "4096"],
+                json!({"session_id":id,"observe":true,"from":4096}),
             ),
             (
                 "write",

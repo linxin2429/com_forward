@@ -54,7 +54,7 @@
 
 - [x] REQ-11：时间索引（同步淘汰、内存上限）、行首游标、expect 参数与结果字段、0003/0004/0013 与 skill。`rx::time_index`、`expect::line_positions_and_timestamps`、`line_timestamps`（已知间隔、跨帧、断言一致、只等待零点、continue 拒绝参数）通过。
 - [x] REQ-10：purpose、attach、opened_by（请求 `_meta` 的 clientInfo，CLI 工具命令在 `_meta` 中携带），PORT_BUSY、SESSION_BUSY、status 的 last_operation 与用途，控制台横幅，0003/0014 与 skill。`purpose_and_attach`（PORT_BUSY 详情、attach 两条记录、4 条上限、非法用途、SESSION_BUSY、CLI 记为 cli、不传时省略）与 `owner_banner` 通过。Claude Code、Codex 是否在 tools/call 的 `_meta` 中携带 clientInfo 未实测，不携带时没有 opened_by。
-- [ ] REQ-06：observe、from、续等状态上限与回收、observers、next 与后台循环，CLI 文本或数字参数。
+- [x] REQ-06：observe、from、续等状态上限与回收、observers、next 与后台循环，CLI 文本或数字参数，0003/0013 §4.6 与 skill。schema 新增约 370 字节。`observe_without_session`（A 旁观时 B 的 expect、read 与 continue 不受影响且共享读位置只受 B 影响、observers、不发送、续等与误用 continue 的提示、from unread/游标、参数互斥、覆盖量一致的 lost_bytes、第 9 份 RESOURCE_LIMIT、取消时状态放回）、`exec::observed_reclaim` 与 CLI 参数转换测试通过。旁观期间会话不因空闲到期只经代码审阅，未做 1 分钟以上的计时测试。
 - [ ] REQ-03：协议 v2 与测试向量、Worker 元数据、devices.json、CLI device、open/list/status，兼容绑定。
 - [ ] REQ-01：respond 规则、口令拦截、调用内发送、结果与日志、continue 恢复次数，模拟倒数验收。
 - [ ] 实机：REQ-03 的 Windows 元数据与换口解析、REQ-01 的 U-Boot 倒数，需授权的主机与设备。

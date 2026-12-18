@@ -30,6 +30,7 @@ description: 通过 com-forward 串口在嵌入式设备上执行命令、等待
 - `ended_by:"timeout"` 不等于失败，命令可能仍在运行。按 `next` 用 `{"continue":"<call_id>"}` 继续等，卡住时 `{"interrupt":"<call_id>"}`。不要重发命令代替等待。
 - 预计还要等 1 分钟以上，且能后台运行 shell 命令并在结束时被唤醒，就后台运行 `next` 中的 shell 循环（每轮 50 秒，退出码 3 表示仍未结束）。退出码 7 表示连不上本机服务（多为沙箱拦截），改用 continue，本会话不再尝试。
 - 续等期间其他写入会使 call_id 失效，此时 continue 返回 INVALID_ARGUMENT，需要重新判断设备状态。
+- 等待期间自己或别人还要操作这台设备时（如“出现 panic 就通知我”），用旁观等待：`{"session_id":"s_…","observe":true,"until":["re:Kernel panic|Oops"],"timeout_ms":50000}`。它不占用会话、不发送任何字节，其他调用照常进行。默认从调用时刻开始看，`"from":"unread"` 从未读处开始。超时后按 `next` 用 `{"observe":true,"continue":"<call_id>"}` 续等，或后台运行 next 中带 `--observe` 的循环。旁观不识别提示符，只能等 until、告警或超时，不能代替带命令的 expect。
 
 ## DEVICE_NOT_READY
 

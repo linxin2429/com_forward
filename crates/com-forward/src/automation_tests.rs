@@ -1325,3 +1325,171 @@ async fn purpose_and_attach() {
     })
     .await
 }
+
+fn status_of(sessions: &Value, id: &str) -> Value {
+    sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["session_id"] == id)
+        .cloned()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observe_without_session() {
+    within(async {
+        let f = Fixture::new();
+        let id = f.shell("", None, "off").await;
+        let position = |f: &Fixture| f.api.0.get(&id).unwrap().core.lock().unwrap().ring.position;
+        // REQ-06：A 旁观等待期间 B 照常执行 expect 和 read，共享读位置只受 B 影响
+        let a = tokio::spawn({
+            let s = f.api.0.get(&id).unwrap();
+            let args = json!({"session_id":id,"observe":true,"until":["re:Kernel panic|Oops"],"timeout_ms":8000});
+            async move { s.expect(serde_json::from_value(args).unwrap(), Instant::now()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let overview = f.api.dispatch("status", json!({})).await.unwrap();
+        assert_eq!(status_of(&overview, &id)["observers"], 1, "{overview}");
+        let b = f.expect(&id, json!({"command":"echo hi","prompt":"re:# $"})).await.unwrap();
+        assert_eq!(b["ok"], true, "{b}");
+        f.api.dispatch("read", json!({"session_id":id})).await.unwrap();
+        let b = f.expect(&id, json!({"command":"oops","prompt":"re:# $"})).await.unwrap();
+        assert_eq!(b["ok"], true, "{b}");
+        let a = a.await.unwrap().unwrap();
+        assert_eq!(
+            (a["ok"].clone(), a["ended_by"].clone(), a["observed"].clone()),
+            (json!(true), json!("until"), json!(true)),
+            "{a}"
+        );
+        assert!(a.get("device_ready").is_none() && a.get("next").is_none());
+        let out = a["output"].as_str().unwrap();
+        assert!(out.contains("hi") && out.ends_with("Internal error: Oops: 17"), "{out}");
+        assert_eq!(position(&f), b["raw"]["next_cursor"].as_u64().unwrap());
+        let overview = f.api.dispatch("status", json!({})).await.unwrap();
+        assert!(status_of(&overview, &id).get("observers").is_none());
+        // B 的命令超时后，A 旁观期间 B 用 continue 续等，call_id 不失效
+        let b = f
+            .expect(&id, json!({"command":"slow 1200 done","prompt":"re:# $","timeout_ms":300}))
+            .await
+            .unwrap();
+        assert_eq!(b["ended_by"], "timeout", "{b}");
+        let a = tokio::spawn({
+            let s = f.api.0.get(&id).unwrap();
+            let args = json!({"session_id":id,"observe":true,"until":["done"],"timeout_ms":5000});
+            async move { s.expect(serde_json::from_value(args).unwrap(), Instant::now()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let b = f.expect(&id, json!({"continue":b["call_id"]})).await.unwrap();
+        assert_eq!(b["ok"], true, "{b}");
+        assert_eq!(a.await.unwrap().unwrap()["ended_by"], "until");
+        // 超时保存旁观状态：next 给出 observe+continue 与后台循环，续等从私有游标继续
+        let writes = f.events("write");
+        let a = f
+            .expect(&id, json!({"observe":true,"until":["marker-9"],"timeout_ms":200}))
+            .await
+            .unwrap();
+        assert_eq!((a["ok"].clone(), a["ended_by"].clone()), (json!(false), json!("timeout")), "{a}");
+        assert_eq!(f.events("write"), writes, "旁观不发送任何字节");
+        let next = &a["next"][0]["arguments"];
+        assert_eq!(*next, json!({"session_id":id,"observe":true,"continue":a["call_id"]}));
+        assert!(a["next"][1]["shell"].as_str().unwrap().contains(" --observe --continue x_"), "{a}");
+        f.expect(&id, json!({"command":"echo marker-9","prompt":"re:# $"})).await.unwrap();
+        let e = f.expect(&id, json!({"continue":a["call_id"]})).await.unwrap_err();
+        assert!(e.message.contains("observe:true"), "{e:?}");
+        let again = f.expect(&id, next.clone()).await.unwrap();
+        assert_eq!(
+            (again["ok"].clone(), again["call_id"].clone(), again["raw"]["cursor"].clone()),
+            (json!(true), a["call_id"].clone(), a["raw"]["cursor"].clone()),
+            "{again}"
+        );
+        let e = f.expect(&id, next.clone()).await.unwrap_err();
+        assert_eq!(e.details["field"], "continue", "已结束的旁观不能再续等");
+        // from：unread 从共享读位置开始，不移动它；游标不能超过接收尾
+        f.api
+            .dispatch("write", json!({"session_id":id,"data":"echo zzz","line_ending":"cr"}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let before = position(&f);
+        let v = f
+            .expect(&id, json!({"observe":true,"from":"unread","until":["zzz"],"timeout_ms":1000}))
+            .await
+            .unwrap();
+        assert_eq!((v["ok"].clone(), v["raw"]["cursor"].clone()), (json!(true), json!(before)), "{v}");
+        assert_eq!(position(&f), before);
+        let v = f
+            .expect(&id, json!({"observe":true,"from":before,"until":["zzz"],"timeout_ms":1000}))
+            .await
+            .unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        let end = f.api.0.get(&id).unwrap().core.lock().unwrap().ring.end;
+        let writes = f.events("write");
+        // 参数错误：不发送、不占用名额
+        for (args, field) in [
+            (json!({"observe":true,"from":end + 1}), "from"),
+            (json!({"observe":true,"command":"echo x"}), "command"),
+            (json!({"observe":true,"interrupt":true}), "interrupt"),
+            (json!({"observe":true,"continue":a["call_id"],"until":["x"]}), "until"),
+            (json!({"from":"now","until":["x"]}), "from"),
+        ] {
+            let e = f.expect(&id, args).await.unwrap_err();
+            assert_eq!((e.code, e.details["field"].clone()), ("INVALID_ARGUMENT", json!(field)));
+        }
+        assert_eq!(f.events("write"), writes);
+        // 旁观落后超过环容量：incomplete，lost_bytes 与覆盖量一致
+        let a = f
+            .expect(&id, json!({"observe":true,"until":["never"],"timeout_ms":100}))
+            .await
+            .unwrap();
+        f.api
+            .dispatch("write", json!({"session_id":id,"data":"big 200000","line_ending":"cr"}))
+            .await
+            .unwrap();
+        let s = f.api.0.get(&id).unwrap();
+        let saved = a["raw"]["next_cursor"].as_u64().unwrap();
+        // 回显 12 字节、20 万行各 12 字节、提示符 12 字节
+        while s.core.lock().unwrap().ring.end < saved + 2_400_024 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let base = s.core.lock().unwrap().ring.base();
+        let v = f.expect(&id, a["next"][0]["arguments"].clone()).await.unwrap();
+        assert_eq!(
+            (v["ok"].clone(), v["ended_by"].clone(), v["incomplete"]["lost_bytes"].clone()),
+            (json!(false), json!("data_lost"), json!(base - saved)),
+            "{v}"
+        );
+        assert_eq!(v["raw"]["lost_bytes"], json!(base - a["raw"]["cursor"].as_u64().unwrap()));
+        // 每会话至多 8 份：第 9 份 RESOURCE_LIMIT；续等已有状态不受限
+        let mut ids = vec![];
+        for _ in 0..8 {
+            let v = f
+                .expect(&id, json!({"observe":true,"until":["never"],"timeout_ms":50}))
+                .await
+                .unwrap();
+            ids.push(v["call_id"].clone());
+        }
+        let e = f
+            .expect(&id, json!({"observe":true,"until":["never"],"timeout_ms":50}))
+            .await
+            .unwrap_err();
+        assert_eq!((e.code, e.details["limit"].clone()), ("RESOURCE_LIMIT", json!(8)));
+        let v = f
+            .expect(&id, json!({"observe":true,"continue":ids[0],"timeout_ms":50}))
+            .await
+            .unwrap();
+        assert_eq!(v["ended_by"], "timeout");
+        // 调用被取消时取出的状态放回，旁观者计数归零
+        let mut pending = Box::pin(f.expect(&id, json!({"observe":true,"continue":ids[1],"timeout_ms":5000})));
+        assert!(futures_poll(&mut pending).await.is_none());
+        drop(pending);
+        assert_eq!(s.core.lock().unwrap().observing, 0);
+        let v = f
+            .expect(&id, json!({"observe":true,"continue":ids[1],"timeout_ms":50}))
+            .await
+            .unwrap();
+        assert_eq!(v["call_id"], ids[1]);
+        f.api.0.shutdown().await.unwrap();
+    })
+    .await
+}

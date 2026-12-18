@@ -63,7 +63,26 @@ pub struct Expect {
     pub profile: Option<String>,
     /// 输出每行前加 [+秒] 到达时间（Worker 时钟），零点为该步命令写入时
     pub timestamps: Option<bool>,
+    /// 旁观等待：不占用会话、不移动读位置、不发送
+    pub observe: Option<bool>,
+    /// 旁观起点，默认 now
+    pub from: Option<Origin>,
 }
+#[derive(Clone, Copy, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Origin {
+    Cursor(u64),
+    Named(Start),
+}
+#[derive(Clone, Copy, Deserialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Start {
+    Now,
+    Unread,
+}
+/// 每会话保存的旁观续等状态上限与回收时间。
+pub const OBSERVED_MAX: usize = 8;
+const OBSERVED_IDLE: Duration = Duration::from_secs(600);
 
 /// 一次执行的规则与命令，超时后随续等状态保存。
 #[derive(Clone, Debug)]
@@ -79,6 +98,8 @@ pub struct Plan {
     pub prompt_source: &'static str,
     /// 输出按行加到达时间前缀
     pub timestamps: bool,
+    /// 旁观等待
+    pub observe: bool,
 }
 impl Plan {
     /// 合并参数与 profile。规则总数、模式写法错误在发送任何字节前返回。
@@ -139,6 +160,7 @@ impl Plan {
             ready_timeout: profile.map_or(DEFAULT_READY, |p| p.ready_timeout),
             prompt_source: source,
             timestamps: false,
+            observe: false,
         })
     }
 }
@@ -154,6 +176,36 @@ pub struct Waiting {
     pos: u64,
     /// 原调用的 raw 起点，续等结果沿用，已扫描区间被覆盖时据此给出 lost_bytes
     cursor: u64,
+}
+/// 旁观续等状态：与命令续等分开保存，按 call_id 取用，超过 OBSERVED_IDLE 未使用即回收。
+#[derive(Clone, Debug)]
+pub struct Observed {
+    pub call_id: String,
+    plan: Plan,
+    step: Step,
+    pos: u64,
+    cursor: u64,
+    used: Instant,
+}
+/// 回收超过 OBSERVED_IDLE 未使用的旁观状态。
+pub fn reclaim(observed: &mut Vec<Observed>, now: Instant) {
+    observed.retain(|o| o.used + OBSERVED_IDLE > now)
+}
+/// 进行中的旁观调用：计入会话的旁观者数；结束或调用被取消时放回续等状态。
+struct Watch<'a> {
+    s: &'a Session,
+    keep: Option<Observed>,
+}
+impl Drop for Watch<'_> {
+    fn drop(&mut self) {
+        let mut c = self.s.core.lock().unwrap();
+        c.observing -= 1;
+        if let Some(mut o) = self.keep.take() {
+            o.used = Instant::now();
+            c.observed.push(o)
+        }
+        c.touch();
+    }
 }
 /// 一步的执行结果，skipped 时没有 step。
 pub struct Done {
@@ -287,13 +339,25 @@ impl<'a> Run<'a> {
         deadline: Instant,
         permit: OwnedSemaphorePermit,
     ) -> Self {
+        Self::build(s, op, deadline, Some(permit))
+    }
+    /// 旁观调用不持有操作许可，不写入也不提交共享读位置。
+    fn observer(s: &'a Session, deadline: Instant) -> Self {
+        Self::build(s, "observe", deadline, None)
+    }
+    fn build(
+        s: &'a Session,
+        op: &'static str,
+        deadline: Instant,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
         let entry = s.core.lock().unwrap().ring.position;
         Self {
             s,
             op,
             call_id: format!("x_{}", random::<16>()),
             deadline,
-            permit: Some(permit),
+            permit,
             pos: entry,
             entry,
             cursor: None,
@@ -562,8 +626,179 @@ fn quotas(total: usize, steps: &[(usize, bool)]) -> Vec<usize> {
         .collect()
 }
 
+fn invalid(field: &str, message: &str) -> Error {
+    let mut e = Error::field(field);
+    e.message = message.into();
+    e
+}
+fn check_limits(a: &Expect) -> Result<(u64, usize)> {
+    let timeout = a
+        .timeout_ms
+        .unwrap_or(if a.interrupt.is_some() { 3000 } else { 10000 });
+    if !(1..=CALL_BUDGET_MS).contains(&timeout) {
+        return Err(Error::field("timeout_ms"));
+    }
+    let max_output = a.max_output_bytes.unwrap_or(16384);
+    if !(4096..=262144).contains(&max_output) {
+        return Err(Error::field("max_output_bytes"));
+    }
+    Ok((timeout, max_output))
+}
+
 impl Session {
+    /// 旁观等待（0015 REQ-06）：不取操作许可、不移动共享读位置、不使命令续等失效、不发送任何字节。
+    async fn observe(&self, a: Expect, start: Instant) -> Result<Value> {
+        let exclusive = [
+            ("command", a.command.is_some()),
+            ("interrupt", a.interrupt.is_some()),
+            ("prompt", a.prompt.is_some()),
+            ("exit_code", a.exit_code.is_some()),
+        ];
+        if let Some((name, _)) = exclusive.iter().find(|(_, set)| *set) {
+            return Err(invalid(name, "observe 只旁观等待，不接受该参数"));
+        }
+        if a.resume.is_some() {
+            let rules = [
+                ("until", a.until.is_some()),
+                ("expect", a.expect.is_some()),
+                ("reject", a.reject.is_some()),
+                ("max_output_bytes", a.max_output_bytes.is_some()),
+                ("timestamps", a.timestamps.is_some()),
+                ("profile", a.profile.is_some()),
+                ("from", a.from.is_some()),
+            ];
+            if let Some((name, _)) = rules.iter().find(|(_, set)| *set) {
+                return Err(invalid(name, "continue 沿用原旁观调用的规则，不接受该参数"));
+            }
+        }
+        let (timeout, max_output) = check_limits(&a)?;
+        // 新旁观先编译规则，参数错误时不占用名额
+        let fresh = match &a.resume {
+            Some(_) => None,
+            None => {
+                let registry = self
+                    .registry
+                    .upgrade()
+                    .ok_or_else(|| Error::stage("SERVICE_STOPPING", "shutdown", "服务正在停止"))?;
+                let name = a.profile.clone().or_else(|| self.profile.clone());
+                let compiled = match &name {
+                    Some(n) => Some(profile::compiled(&registry.paths, n).await?),
+                    None => None,
+                };
+                let lists = [
+                    ("until", a.until.as_deref().unwrap_or_default()),
+                    ("expect", a.expect.as_deref().unwrap_or_default()),
+                    ("reject", a.reject.as_deref().unwrap_or_default()),
+                ];
+                let mut plan = Plan::new(compiled.as_ref(), None, None, lists)?;
+                // 提示符和续行不结束旁观，结束条件只有 until、告警、超时和断开
+                plan.rules.prompt = Prompt::Never;
+                plan.rules.continuation = None;
+                plan.observe = true;
+                plan.max_output = max_output;
+                plan.timestamps = a.timestamps == Some(true);
+                Some(plan)
+            }
+        };
+        if let Some(e) = self.closed_error() {
+            return Err(e);
+        }
+        let deadline = start + Duration::from_millis(timeout);
+        let mut run = Run::observer(self, deadline);
+        let (plan, mut step, mut pos, cursor, keep) = {
+            let mut c = self.core.lock().unwrap();
+            reclaim(&mut c.observed, Instant::now());
+            let picked = match (&a.resume, fresh) {
+                (Some(id), _) => {
+                    let Some(i) = c.observed.iter().position(|o| &o.call_id == id) else {
+                        return Err(invalid(
+                            "continue",
+                            "没有可续等的旁观：已结束、超过 10 分钟未使用被回收，或正由另一调用续等",
+                        ));
+                    };
+                    // 取出的状态占用的名额转给本次调用，结束或取消时放回
+                    let o = c.observed.remove(i);
+                    run.call_id = o.call_id.clone();
+                    let mut step = o.step.clone();
+                    step.reset_output();
+                    (o.plan.clone(), step, o.pos, o.cursor, Some(o))
+                }
+                (None, Some(plan)) => {
+                    if c.observed.len() + c.observing >= OBSERVED_MAX {
+                        return Err(Error::new(
+                            "RESOURCE_LIMIT",
+                            "本会话的旁观调用与旁观续等状态已达 8 份：先续等已有的 call_id，未使用的状态 10 分钟后回收",
+                        )
+                        .with(json!({"resource":"observers","limit":OBSERVED_MAX})));
+                    }
+                    let pos = match a.from {
+                        None | Some(Origin::Named(Start::Now)) => c.ring.end,
+                        Some(Origin::Named(Start::Unread)) => c.ring.position,
+                        Some(Origin::Cursor(n)) if n <= c.ring.end => n,
+                        Some(Origin::Cursor(_)) => {
+                            return Err(invalid("from", "游标超出接收尾，取值不能大于 end_cursor"));
+                        }
+                    };
+                    let mut step =
+                        Step::new(&plan.rules, None, None, plan.max_output, Instant::now());
+                    if plan.timestamps {
+                        // 零点为调用开始的时刻，换算到 Worker 时钟
+                        step.clock(c.ring.worker_now())
+                    }
+                    (plan, step, pos, pos, None)
+                }
+                (None, None) => unreachable!("新旁观总是先编译规则"),
+            };
+            c.observing += 1;
+            picked
+        };
+        let mut watch = Watch { s: self, keep };
+        run.mark("begin", json!({}));
+        self.scan(&mut step, &plan.rules, &mut pos, deadline).await;
+        let timed_out = step.end == Some(End::Timeout);
+        watch.keep = timed_out.then(|| Observed {
+            call_id: run.call_id.clone(),
+            plan: plan.clone(),
+            step: step.clone(),
+            pos,
+            cursor,
+            used: Instant::now(),
+        });
+        drop(watch);
+        let raw = {
+            let c = self.core.lock().unwrap();
+            let mut raw = json!({"cursor":cursor,"next_cursor":pos});
+            if cursor < c.ring.base() {
+                raw["lost_bytes"] = json!(c.ring.base() - cursor)
+            }
+            if c.ring.end > pos {
+                raw["pending_bytes"] = json!(c.ring.end - pos)
+            }
+            raw
+        };
+        let done = [Done {
+            index: 0,
+            command: None,
+            step: Some(step),
+            skipped: None,
+            exit_skipped: false,
+        }];
+        let mut value = self.report(&run, &plan, &done, timed_out, false, start);
+        value["raw"] = raw;
+        run.mark(
+            "end",
+            json!({"ended_by":value["ended_by"],"ok":value["ok"]}),
+        );
+        Ok(value)
+    }
+
     pub async fn expect(&self, a: Expect, start: Instant) -> Result<Value> {
+        if a.observe == Some(true) {
+            return self.observe(a, start).await;
+        }
+        if a.from.is_some() {
+            return Err(invalid("from", "from 只用于 observe:true"));
+        }
         let has_rules = [
             ("until", a.until.is_some()),
             ("expect", a.expect.is_some()),
@@ -598,12 +833,7 @@ impl Session {
         if matches!(a.interrupt, Some(Interrupt::All(false))) {
             return Err(Error::field("interrupt"));
         }
-        let timeout = a
-            .timeout_ms
-            .unwrap_or(if a.interrupt.is_some() { 3000 } else { 10000 });
-        if !(1..=CALL_BUDGET_MS).contains(&timeout) {
-            return Err(Error::field("timeout_ms"));
-        }
+        let (timeout, max_output) = check_limits(&a)?;
         let (commands, multi) = match a.command {
             None => (vec![], false),
             Some(Commands::One(c)) => (vec![c], false),
@@ -625,10 +855,6 @@ impl Session {
                     "command".into()
                 }));
             }
-        }
-        let max_output = a.max_output_bytes.unwrap_or(16384);
-        if !(4096..=262144).contains(&max_output) {
-            return Err(Error::field("max_output_bytes"));
         }
         let registry = self
             .registry
@@ -689,7 +915,9 @@ impl Session {
                     Some(w) if w.call_id == id => Some(w),
                     other => {
                         let mut e = Error::field(field);
-                        e.message = if other.is_some() {
+                        e.message = if c.observed.iter().any(|o| o.call_id == id) {
+                            "该 call_id 属于旁观调用，续等须同时传 observe:true".into()
+                        } else if other.is_some() {
                             "call_id 与当前续等状态不一致：已被另一次执行替换".into()
                         } else {
                             "没有可续等的执行：已完成、已失效或已被其他写入清除".into()
@@ -960,7 +1188,9 @@ impl Session {
             .find(|d| !d.step.as_ref().unwrap().ok(rules))
         {
             let s = d.step.as_ref().unwrap();
-            if s.end == Some(End::Timeout) {
+            if s.end == Some(End::Timeout) && plan.observe {
+                "旁观超时，未命中 until 或告警；可按 next 继续旁观".to_owned()
+            } else if s.end == Some(End::Timeout) {
                 let state = if self.busy_output() {
                     "设备仍在输出"
                 } else {
@@ -1007,7 +1237,12 @@ impl Session {
         if let Some((bytes, lines)) = run.unread {
             r["unread_before"] = json!({"bytes":bytes,"lines":lines})
         }
-        r["device_ready"] = json!(last.is_some_and(|s| s.device_ready));
+        if plan.observe {
+            // 旁观不识别提示符，不给 device_ready
+            r["observed"] = json!(true)
+        } else {
+            r["device_ready"] = json!(last.is_some_and(|s| s.device_ready));
+        }
         r["elapsed_ms"] = json!(start.elapsed().as_millis() as u64);
         r["call_id"] = json!(run.call_id);
         if plan.prompt_source == "learned" {
@@ -1024,7 +1259,25 @@ impl Session {
             }
         }
         let id = &self.id;
+        let shell = |args: &str, why: &str| {
+            let registry = self.registry.upgrade()?;
+            let bin = registry.paths.bin().join("com-forward");
+            let bin = format!("'{}'", bin.display().to_string().replace('\'', r"'\''"));
+            Some(json!({"shell":format!(
+                "i=0; while [ \"$i\" -lt 12 ]; do {bin} expect --session-id {id}{args} --continue {} --timeout-ms 50000; rc=$?; [ \"$rc\" -ne 3 ] && exit \"$rc\"; i=$((i + 1)); done; exit 3",
+                run.call_id
+            ),"why":why}))
+        };
         let next = match end {
+            Some(End::Timeout) if waiting && plan.observe => {
+                let resume = json!({"arguments":{"session_id":id,"observe":true,"continue":run.call_id},"why":"继续旁观，规则与扫描位置由服务端保存"});
+                let mut next = vec![resume];
+                next.extend(shell(
+                    " --observe",
+                    "预计还要等 1 分钟以上时在后台运行，约 10 分钟，结束后读取输出；期间会话可照常使用",
+                ));
+                next
+            }
             Some(End::Timeout) if waiting => {
                 let resume = json!({"arguments":{"session_id":id,"continue":run.call_id},"why":"继续等待，规则和已命中的断言由服务端保存，不要重发命令"});
                 let stop = json!({"arguments":{"session_id":id,"interrupt":run.call_id},"why":"发送中断，回到提示符"});
@@ -1033,14 +1286,10 @@ impl Session {
                 } else {
                     vec![stop, resume]
                 };
-                if let Some(registry) = self.registry.upgrade() {
-                    let bin = registry.paths.bin().join("com-forward");
-                    let bin = format!("'{}'", bin.display().to_string().replace('\'', r"'\''"));
-                    next.push(json!({"shell":format!(
-                        "i=0; while [ \"$i\" -lt 12 ]; do {bin} expect --session-id {id} --continue {} --timeout-ms 50000; rc=$?; [ \"$rc\" -ne 3 ] && exit \"$rc\"; i=$((i + 1)); done; exit 3",
-                        run.call_id
-                    ),"why":"预计还要等 1 分钟以上时在后台运行，约 10 分钟，结束后读取输出；退出码 7 表示连不上服务，改用 continue"}));
-                }
+                next.extend(shell(
+                    "",
+                    "预计还要等 1 分钟以上时在后台运行，约 10 分钟，结束后读取输出；退出码 7 表示连不上服务，改用 continue",
+                ));
                 next
             }
             Some(End::Continuation) => {
@@ -1065,7 +1314,34 @@ impl Session {
 
 #[cfg(test)]
 mod tests {
-    use super::quotas;
+    use super::*;
+    #[test]
+    fn observed_reclaim() {
+        // 10 分钟未使用的旁观状态回收，其余保留
+        let plan = Plan::new(
+            None,
+            None,
+            None,
+            [("until", &[]), ("expect", &[]), ("reject", &[])],
+        )
+        .unwrap();
+        let now = Instant::now();
+        let state = |id: &str, used: Instant| Observed {
+            call_id: id.into(),
+            step: Step::new(&plan.rules, None, None, 4096, now),
+            plan: plan.clone(),
+            pos: 0,
+            cursor: 0,
+            used,
+        };
+        let mut all = vec![
+            state("old", now),
+            state("new", now + Duration::from_secs(1)),
+        ];
+        reclaim(&mut all, now + OBSERVED_IDLE);
+        let left: Vec<_> = all.iter().map(|o| o.call_id.as_str()).collect();
+        assert_eq!(left, ["new"]);
+    }
     #[test]
     fn output_quotas() {
         // 未超出时全给；超出时失败步骤优先

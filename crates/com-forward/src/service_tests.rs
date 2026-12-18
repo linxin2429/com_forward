@@ -100,7 +100,7 @@ const AUTH: &str = "Authorization: Bearer test-only\r\n";
 /// 0013 定稿时七个工具定义的合计字节数（tools/list 中逐个序列化）。
 const TOOLS_0013: usize = 7029;
 /// 已实现的 0015 需求数，每项新增不超过 1 KiB。
-const REQ_0015: usize = 2;
+const REQ_0015: usize = 3;
 async fn rpc(port: u16, method: &str, params: Value) -> Value {
     let body = json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}).to_string();
     let (status, text) = request(

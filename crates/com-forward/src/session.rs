@@ -2,7 +2,7 @@ use crate::{
     Error, Result,
     channel::{read_frame, write_frame},
     config::{Host, Paths, Platform},
-    exec::Waiting,
+    exec::{Observed, Waiting},
     log::{Logs, Mode, Sink},
     now, profile, random,
     rx::{Encoding, Query, Ring, Wait},
@@ -510,6 +510,8 @@ impl Registry {
                 op: ("open", now()),
                 learned: None,
                 waiting: None,
+                observed: vec![],
+                observing: 0,
                 memory: Memory::default(),
                 console: Console::default(),
                 owner: Owner {
@@ -640,6 +642,10 @@ pub(crate) struct Core {
     pub learned: Option<String>,
     /// expect 超时后的续等状态，每会话至多一份
     pub waiting: Option<Box<Waiting>>,
+    /// 旁观调用超时后的续等状态，与 waiting 分开保存
+    pub observed: Vec<Observed>,
+    /// 进行中的旁观调用数，期间会话不因空闲到期
+    pub observing: usize,
     /// log_mode=off 时的内存快照与标签
     pub memory: Memory,
     /// 人工控制台的附着与仲裁状态
@@ -803,6 +809,9 @@ impl Session {
         if let Some(w) = &c.waiting {
             v["pending_expect"] = json!({"call_id":w.call_id})
         }
+        if c.observing > 0 {
+            v["observers"] = json!(c.observing)
+        }
         if c.console.attached > 0 {
             v["consoles"] = json!(c.console.attached)
         }
@@ -936,8 +945,8 @@ impl Session {
                 if c.closing {
                     return;
                 }
-                // 有控制台附着时不到期；最后一个断开时 active 更新为断开时刻
-                if c.console.attached > 0 {
+                // 有控制台附着或旁观调用时不到期；最后一个结束时 active 更新为结束时刻
+                if c.console.attached > 0 || c.observing > 0 {
                     Instant::now() + self.idle
                 } else {
                     c.active + self.idle
@@ -948,7 +957,9 @@ impl Session {
             let expired = {
                 let mut c = self.core.lock().unwrap();
                 c.op = ("close", now());
-                c.console.attached == 0 && c.active + self.idle <= Instant::now()
+                c.console.attached == 0
+                    && c.observing == 0
+                    && c.active + self.idle <= Instant::now()
             };
             if expired {
                 self.begin_close("IDLE_TIMEOUT");
