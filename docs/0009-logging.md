@@ -35,7 +35,7 @@ host、port 分别按 UTF-8 字节编码，仅 ASCII 字母、数字、下划线
 
 ### JSONL
 
-每行一个 UTF-8 JSON 对象加 LF，JSON 内换行转义。ts 取 Worker 的 UTC 毫秒时间，seq 从 1 连续递增（跨轮转），dir 为 rx 或 tx，data 为字符串。文本省略 encoding，二进制记录使用标准带填充的 Base64（RFC 4648，无换行）。例如回显先于确认入队时可得到
+每行一个 UTF-8 JSON 对象加 LF，JSON 内换行转义。ts 取 Worker 的 UTC 毫秒时间，seq 从 1 连续递增（跨轮转），dir 为 rx 或 tx，data 为字符串。来自 [人工控制台](0014-console.md) 的 tx 另带 `"by":"console"`，Agent 的写入不带该字段。文本省略 encoding，二进制记录使用标准带填充的 Base64（RFC 4648，无换行）。例如回显先于确认入队时可得到
 
 ```jsonl
 {"ts":"2026-12-16T02:30:05.106Z","seq":1,"dir":"rx","data":"AT\r\n"}

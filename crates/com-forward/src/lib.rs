@@ -2,6 +2,7 @@ mod call;
 pub mod channel;
 mod cli;
 mod config;
+mod console;
 mod credentials;
 mod exec;
 mod expect;
@@ -13,6 +14,7 @@ mod rx;
 mod session;
 mod snapshot;
 mod ssh;
+mod terminal;
 pub use cli::run;
 
 use chrono::{DateTime, SecondsFormat, Utc};

@@ -129,6 +129,24 @@ com-forward host list
 
 **命令超时后按结果中的 `next` 续等，不要重发命令。** 如果收到 `WRITE_UNCERTAIN` 或写请求的响应丢失，设备可能已经执行指令，请勿自动重发。
 
+### 在 Agent 使用时查看和输入
+
+Agent 打开串口后，Windows 上的 COM 口由远端程序独占，PuTTY 等终端无法再打开它。改用 `com-forward console` 附着到同一会话，实时查看收发并直接输入。附着不影响 Agent 的读取进度。
+
+```bash
+com-forward console                         # 只有一个会话时直接附着
+com-forward console s_0123456789abcdef0123456789abcdef
+com-forward console --host lab --port COM4  # 端口已有会话时附着，否则打开它
+```
+
+- 在其他电脑上使用时，通过 SSH 登录运行服务的 Linux 主机：`ssh -t <主机> com-forward console`。
+- 想用 MobaXterm 或 PuTTY：在 Linux 主机上加 `--listen 127.0.0.1:7001`，在自己的电脑上执行 `ssh -L 7001:127.0.0.1:7001 <主机>`，终端软件以 Raw 模式连接 `127.0.0.1:7001`。
+- 按 Ctrl-] 后再按：`q` 断开，`t` 接管或释放，`w` 切换只读，`x` 显示 Agent 发送的内容，`?` 帮助。Ctrl-C 会发给设备。
+- 你在输入时（3 秒内有按键，或一行还没敲回车），Agent 的写入会被拒绝且不发送。接管后 Agent 只能读取，不能写入或关闭会话，断开控制台即自动释放。控制台附着期间会话不会因空闲而释放。
+- 记录日志的会话会保存键盘输入，输入口令前请确认会话以 `log_mode` 为 `off` 打开，例如 `com-forward console --host lab --port COM4 --log-mode off`。
+
+完整说明见 [0014 人工控制台](docs/0014-console.md)。
+
 ### 设备配置
 
 expect 和 status 需要知道设备的提示符、告警关键字和状态命令。没有 profile 时 expect 会从 `#`、`$`、`%` 结尾的提示符自动学习，但带 session_id 的 status 需要 profile。内置 `linux-sh` 适用于常见 Linux shell，可在 open 时传 `"profile": "linux-sh"` 或绑定端口。专用设备可由人登记 profile 并绑定端口，打开该端口时自动使用，格式见 [0013 §6](docs/0013-device-automation.md)。

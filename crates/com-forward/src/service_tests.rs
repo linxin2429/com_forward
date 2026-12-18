@@ -536,3 +536,5 @@ async fn intermediate_progress_precedes_result() {
 
 #[path = "automation_tests.rs"]
 mod automation;
+#[path = "console_tests.rs"]
+mod console_tests;

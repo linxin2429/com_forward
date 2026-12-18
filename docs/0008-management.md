@@ -13,7 +13,7 @@
 | `$XDG_DATA_HOME/com-forward/current` | 原子切换到已验证的版本目录，服务运行期间固定解析后的发布目录 |
 | `$XDG_CONFIG_HOME/com-forward/` | `hosts.json`、`known_hosts`、`token`、`config.lock`、`install.lock`，可选的 `service.json`、`bindings.json`，均 0600；`profiles/<name>.json` 目录 0700、文件 0600 |
 | `$XDG_CONFIG_HOME/systemd/user/com-forward.service` | 安装时生成的用户 unit，ExecStart 使用绝对程序路径并正确转义 |
-| `$XDG_RUNTIME_DIR/com-forward/` | 服务单例锁、主连接套接字和登记检查暂存入口 |
+| `$XDG_RUNTIME_DIR/com-forward/` | 服务单例锁、主连接套接字、登记检查暂存入口和人工控制台套接字 `console.sock`（0600） |
 | `$XDG_STATE_HOME/com-forward/logs/` | [会话目录与容量管理](0009-logging.md) |
 | `$XDG_STATE_HOME/com-forward/snapshots/` | 设备状态快照与 `index.json`，至多 64 MiB、1000 个文件，见 [0013 §5.4](0013-device-automation.md) |
 
@@ -82,6 +82,7 @@ claude plugin uninstall com-forward@com-forward --scope user
 | `host remove <alias>` | 删除登记及其独占的 Secret Service 条目，保留 known_hosts 和用户密钥文件 |
 | `status`、`list`、`open`、`read`、`write`、`expect`、`close` | 工具命令，与同名 MCP 工具相同，经本机 `/mcp` 调用。参数由工具定义生成（`--kebab-case`，`--json` 原样传参），stdout 为结果或 Error JSON，退出码按工具定义，见 [0013 §11](0013-device-automation.md)。调用前确认监听者是本用户的服务，服务版本与 CLI 不一致时退出码 7 |
 | `session close <session_id>` | 访问下述管理接口强制关闭，与普通 `close` 不同 |
+| `console [<session_id>] [--host <alias> --port <port> [串口参数]] [--read-only] [--from tail\|base\|end] [--show-tx] [--enter cr\|lf\|crlf] [--escape ^X] [--listen 127.0.0.1:<port>]` | 人工控制台，经 `console.sock` 附着到会话，实时显示收发并转发键盘输入，见 [0014](0014-console.md)。退出码 0 为用户断开，1 为连接或附着失败，2 为需要指定会话，3 为会话结束 |
 | `profile list`、`profile show <name>`、`profile check <file>` | 离线读取：列出内置与已登记 profile、digest 和端口绑定（失效的绑定标出），显示内容，校验文件但不登记 |
 | `profile add <file> [--replace]`、`profile remove <name>` | 在 config.lock 下校验并原子写入 `profiles/<name>.json`。同名已存在须加 --replace，不得与内置同名，至多 64 个。删除仍被绑定的 profile 时拒绝 |
 | `profile bind <host> <port> <name>`、`profile unbind <host> <port>` | 在 config.lock 下写 `bindings.json`，记录主机的目标标识。主机删除或改地址后绑定失效，需重新 bind。格式见 [0013 §6.2](0013-device-automation.md) |
@@ -137,6 +138,8 @@ claude plugin uninstall com-forward@com-forward --scope user
 | POST /sessions/{session_id}/close | JSON 空对象 | 与 close 同一释放结果，但为强制关闭 |
 
 强制关闭先原子标记 Closing，阻止新调用，唤醒 read 或 wait 返回已到数据和 closed。若写仍未确认则终止通道并向原调用报告 WRITE_UNCERTAIN。等待已有操作归还许可，复用唯一收尾任务；已有关闭任务时只等待该任务，不再发 Close。超时后任务继续，CLI 明确提示查询列表。普通 MCP close 遇到操作冲突仍返回 SESSION_BUSY。
+
+人工控制台不走 HTTP。服务取得单例锁后在运行目录创建 `console.sock`，删除同名旧套接字，路径被其他类型文件或符号链接占用时启动失败。连接按对端凭据核对 uid 与服务相同，同 uid 本就能读取 Token 文件，信任范围与 Bearer 令牌一致。帧格式与会话层规则见 [0014](0014-console.md)。停机时停止接受新连接，已附着的控制台随会话关闭收到结束原因，服务退出前删除套接字。
 
 错误正文使用 [Error](0003-mcp.md)。认证与来源按入口规则；参数错误 400，未知资源或会话 404，方法不支持 405，状态冲突 409，超时 504，停机 503，其他内部或清理错误 500。管理 CLI 只读 Token 文件，禁用代理和重定向，关闭命令 HTTP 超时设为 60 秒。服务运行日志只记录阶段、别名、会话 ID、字节计数、状态和脱敏错误，不记录请求正文、Authorization、凭据和串口内容。
 

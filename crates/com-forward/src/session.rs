@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot, watch},
     time::{Instant, sleep_until, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
@@ -34,6 +34,19 @@ const RING_MIN: usize = 1 << 20;
 const RING_MAX: usize = 16 << 20;
 // 未应答 Ping 数达到该值时停发，等待心跳超时结算。
 const MAX_PINGS: usize = (HEARTBEAT_TIMEOUT.as_secs() / PING_INTERVAL.as_secs()) as usize;
+// 人工输入后这段时间内视为正在输入，Agent 写入被拒。
+pub const TYPING_QUIET: Duration = Duration::from_secs(3);
+// 人工输入未以行结束符收尾时，这段时间内视为半行未完成。
+pub const LINE_OPEN: Duration = Duration::from_secs(30);
+// 人工输入块的确认截止：固定余量加按波特率估算的发送时间。
+const INPUT_MARGIN: Duration = Duration::from_secs(5);
+// 每块人工输入的上限与排队块数，队列满时背压到控制台连接。
+pub const INPUT_MAX: usize = 4096;
+const INPUT_QUEUE: usize = 8;
+// 控制台事件广播容量，接收方落后时得到 Lagged 而不阻塞 drive 循环。
+const EVENTS: usize = 64;
+// 发送事件中供显示的前缀长度。
+const TX_HEAD: usize = 1024;
 
 /// 每个字符在线路上占用的位数，含起始位。
 fn frame_bits(s: &Settings) -> u64 {
@@ -108,9 +121,13 @@ impl Write {
         Ok((data, query))
     }
 }
+/// 按波特率估算 len 字节的发送毫秒数。
+fn send_ms(settings: &Settings, len: usize) -> u64 {
+    (len as u64 * frame_bits(settings) * 1000).div_ceil(settings.baud as u64)
+}
 /// 按波特率估算发送时间，超过剩余预算或单次上限时返回 WRITE_TOO_LARGE。
 pub fn too_large(settings: &Settings, len: usize, deadline: Instant) -> Result<()> {
-    let estimate = (len as u64 * frame_bits(settings) * 1000).div_ceil(settings.baud as u64);
+    let estimate = send_ms(settings, len);
     let remaining = deadline
         .saturating_duration_since(Instant::now())
         .as_millis() as u64;
@@ -399,6 +416,7 @@ impl Registry {
         let log = log.map(Arc::new);
         let path = log.as_ref().map(|l| l.path.clone());
         let (commands, rx) = mpsc::channel(1);
+        let (inputs, input_rx) = mpsc::channel(INPUT_QUEUE);
         let opened = now();
         let capacity = ring_capacity(&settings);
         let s = Arc::new(Session {
@@ -412,6 +430,8 @@ impl Registry {
             log: log.clone(),
             registry: Arc::downgrade(self),
             commands,
+            inputs,
+            events: broadcast::channel(EVENTS).0,
             operation: Arc::new(Semaphore::new(1)),
             core: Mutex::new(Core {
                 ring: Ring::new(capacity),
@@ -423,6 +443,7 @@ impl Registry {
                 learned: None,
                 waiting: None,
                 memory: Memory::default(),
+                console: Console::default(),
             }),
             changed: watch::channel(()).0,
             closed: watch::channel(None).0,
@@ -436,7 +457,10 @@ impl Registry {
             }
             index.sessions.insert(id.clone(), s.clone());
         }
-        tokio::spawn(s.clone().drive(channel, seq, rx, reservation, log));
+        tokio::spawn(
+            s.clone()
+                .drive(channel, seq, rx, input_rx, reservation, log),
+        );
         tokio::spawn(s.idle());
         Ok(json!({"session_id":id,"log_path":path,"profile":profile_name}))
     }
@@ -451,6 +475,48 @@ impl Registry {
             .get(id)
             .cloned()
             .ok_or_else(|| Error::new("SESSION_NOT_FOUND", "会话不存在"))
+    }
+    /// 控制台按主机和端口进入：端口已有会话时返回它和 true，忽略本次的串口参数；
+    /// 否则按 open 的规则打开。端口处于预占时与 open 相同返回 PORT_BUSY。
+    pub async fn open_or_find(
+        self: &Arc<Self>,
+        args: Open,
+        deadline: Instant,
+    ) -> Result<(Arc<Session>, bool)> {
+        let host = self.host(&args.host).await?;
+        let port = host.platform.port(&args.port)?;
+        let existing = {
+            let index = self.index.lock().unwrap();
+            index
+                .ports
+                .get(&(args.host.clone(), port))
+                .and_then(|id| index.sessions.get(id))
+                .cloned()
+        };
+        if let Some(s) = existing {
+            return Ok((s, true));
+        }
+        let v = self.open(args, deadline).await?;
+        Ok((self.get(v["session_id"].as_str().unwrap())?, false))
+    }
+    /// 未指定会话时：恰有一个 open 会话则返回它，否则返回全部会话的简要信息供用户选择。
+    pub fn only_open(&self) -> std::result::Result<Arc<Session>, Vec<Value>> {
+        let all: Vec<_> = self
+            .index
+            .lock()
+            .unwrap()
+            .sessions
+            .values()
+            .cloned()
+            .collect();
+        let open: Vec<_> = all
+            .iter()
+            .filter(|s| s.core.lock().unwrap().reason.is_none())
+            .collect();
+        if let [s] = open[..] {
+            return Ok(s.clone());
+        }
+        Err(self.sessions())
     }
     pub fn sessions(&self) -> Vec<Value> {
         let mut all: Vec<_> = self
@@ -504,12 +570,88 @@ pub(crate) struct Core {
     pub waiting: Option<Box<Waiting>>,
     /// log_mode=off 时的内存快照与标签
     pub memory: Memory,
+    /// 人工控制台的附着与仲裁状态
+    console: Console,
 }
 impl Core {
     pub fn touch(&mut self) {
         self.last_call = now();
         self.active = Instant::now()
     }
+}
+/// 写入来源：Agent（MCP 或 CLI 工具命令）或某个控制台连接。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Source {
+    Agent,
+    Console(u64),
+}
+/// 推送给控制台连接的会话事件。
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// 写入已确认；head 为前 TX_HEAD 字节，total 为实际写入字节数
+    Tx {
+        by: Source,
+        total: usize,
+        head: Vec<u8>,
+    },
+    /// 接管者或附着数变化
+    Control {
+        takeover: Option<u64>,
+        consoles: u32,
+    },
+    /// Agent 的写入或关闭被控制台仲裁拒绝
+    Blocked {
+        op: &'static str,
+        cause: &'static str,
+    },
+}
+/// 人工控制台的仲裁状态，与接收环共用会话短锁。
+#[derive(Default)]
+struct Console {
+    attached: u32,
+    next: u64,
+    takeover: Option<u64>,
+    last_input: Option<Instant>,
+    /// 最近一段未以行结束符收尾的人工输入的开始时刻
+    line_open: Option<Instant>,
+    /// 已确认的人工写入累计字节数
+    tx_total: u64,
+}
+impl Console {
+    /// Agent 写入（close=false）或关闭（close=true）前的检查，返回拒绝原因。
+    fn blocks(&self, close: bool) -> Option<(&'static str, Option<Duration>)> {
+        if self.takeover.is_some() {
+            return Some(("takeover", None));
+        }
+        let now = Instant::now();
+        let typing = [
+            self.last_input.map(|t| t + TYPING_QUIET),
+            self.line_open.map(|t| t + LINE_OPEN),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|t| *t > now)
+        .max();
+        if let Some(until) = typing {
+            return Some(("typing", Some(until - now)));
+        }
+        if close && self.attached > 0 {
+            return Some(("attached", None));
+        }
+        None
+    }
+}
+fn console_control(cause: &'static str, retry: Option<Duration>) -> Error {
+    let message = match cause {
+        "takeover" => "用户已通过控制台接管该会话，未发送任何数据",
+        "typing" => "用户正在控制台输入，未发送任何数据，可稍后重试",
+        _ => "用户的控制台仍附着在该会话上，未关闭",
+    };
+    let mut e = Error::new("CONSOLE_CONTROL", message).with(json!({"cause":cause}));
+    if let Some(d) = retry {
+        e.details["retry_after_ms"] = json!(d.as_millis().max(1) as u64)
+    }
+    e
 }
 pub struct Session {
     pub id: String,
@@ -525,6 +667,9 @@ pub struct Session {
     pub core: Mutex<Core>,
     operation: Arc<Semaphore>,
     commands: mpsc::Sender<Pending>,
+    /// 人工输入队列，不占操作许可，与 commands 共用 drive 循环的单一在途写入
+    inputs: mpsc::Sender<Pending>,
+    events: broadcast::Sender<Event>,
     pub changed: watch::Sender<()>,
     closed: watch::Sender<Option<Result<()>>>,
     release: watch::Sender<Option<Result<()>>>,
@@ -533,7 +678,9 @@ pub struct Session {
 struct Pending {
     data: Vec<u8>,
     deadline: Instant,
-    permit: OwnedSemaphorePermit,
+    by: Source,
+    /// Agent 写入持有操作许可，人工输入没有
+    permit: Option<OwnedSemaphorePermit>,
     reply: oneshot::Sender<Result<Ack>>,
     start: u64,
     skipped: u64,
@@ -541,7 +688,7 @@ struct Pending {
 }
 pub struct Ack {
     /// 写入结算前许可随写入保存在 drive 任务中，调用方取消时其他操作仍须等它结算
-    pub permit: OwnedSemaphorePermit,
+    pub permit: Option<OwnedSemaphorePermit>,
     pub start: u64,
     skipped: u64,
     time: Instant,
@@ -578,7 +725,22 @@ impl Session {
         if let Some(w) = &c.waiting {
             v["pending_expect"] = json!({"call_id":w.call_id})
         }
+        if c.console.attached > 0 {
+            v["consoles"] = json!(c.console.attached)
+        }
+        if c.console.takeover.is_some() {
+            v["control"] = json!("takeover")
+        }
         v
+    }
+    /// 已确认的人工写入累计字节数，调用前后相减得到 console_tx_bytes。
+    pub fn console_tx(&self) -> u64 {
+        self.core.lock().unwrap().console.tx_total
+    }
+    /// 控制台仲裁拒绝 Agent 操作时通知各控制台，返回对外错误。
+    fn blocked(&self, op: &'static str, cause: &'static str, retry: Option<Duration>) -> Error {
+        let _ = self.events.send(Event::Blocked { op, cause });
+        console_control(cause, retry)
     }
     /// 取得操作许可并登记操作名，冲突时返回 SESSION_BUSY 和正在执行的操作。
     pub fn permit(&self, op: &'static str) -> Result<OwnedSemaphorePermit> {
@@ -621,6 +783,7 @@ impl Session {
     }
     /// 共享写入路径：write、expect、设备状态采集的每一次写入都经过这里。
     /// 写入使续等状态失效；许可随写入交给 drive 任务，确认后随 Ack 交还。
+    /// 人工控制台接管或正在输入时拒绝，不发送任何字节。
     pub async fn submit(
         &self,
         data: Vec<u8>,
@@ -637,12 +800,18 @@ impl Session {
             if let Some(e) = &c.reason {
                 return Err(closed(e));
             }
+            if let Some((cause, retry)) = c.console.blocks(false) {
+                let op = c.op.0;
+                drop(c);
+                return Err(self.blocked(op, cause, retry));
+            }
             c.waiting = None;
             self.commands
                 .try_send(Pending {
                     data,
                     deadline,
-                    permit,
+                    by: Source::Agent,
+                    permit: Some(permit),
                     reply,
                     start: 0,
                     skipped: 0,
@@ -689,14 +858,19 @@ impl Session {
                 if c.closing {
                     return;
                 }
-                c.active + self.idle
+                // 有控制台附着时不到期；最后一个断开时 active 更新为断开时刻
+                if c.console.attached > 0 {
+                    Instant::now() + self.idle
+                } else {
+                    c.active + self.idle
+                }
             };
             tokio::select! {_=sleep_until(when)=>{},_=self.stop.cancelled()=>return}
             let permit = self.operation.clone().acquire_owned().await.unwrap();
             let expired = {
                 let mut c = self.core.lock().unwrap();
                 c.op = ("close", now());
-                c.active + self.idle <= Instant::now()
+                c.console.attached == 0 && c.active + self.idle <= Instant::now()
             };
             if expired {
                 self.begin_close("IDLE_TIMEOUT");
@@ -755,6 +929,11 @@ impl Session {
             if !force && c.closing {
                 return Err(busy(&c));
             }
+            // 普通关闭不能释放用户仍在使用的控制台会话；管理关闭和停机不受限
+            if !force && let Some((cause, retry)) = c.console.blocks(true) {
+                drop(c);
+                return Err(self.blocked("close", cause, retry));
+            }
         }
         self.begin_close(code);
         drop(permit);
@@ -768,12 +947,151 @@ impl Session {
     }
 }
 
+/// 控制台对会话的一次附着（0014 §3）。Drop 时释放本连接的接管，
+/// 最后一个附着断开时从断开时刻重新开始空闲计时。
+pub struct Attachment {
+    pub session: Arc<Session>,
+    pub id: u64,
+}
+impl Session {
+    pub fn attach(self: &Arc<Self>) -> Result<Attachment> {
+        let mut c = self.core.lock().unwrap();
+        if c.closing {
+            return Err(busy(&c));
+        }
+        c.console.attached += 1;
+        c.console.next += 1;
+        let id = c.console.next;
+        let _ = self.events.send(Event::Control {
+            takeover: c.console.takeover,
+            consoles: c.console.attached,
+        });
+        Ok(Attachment {
+            session: self.clone(),
+            id,
+        })
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<Event> {
+        self.events.subscribe()
+    }
+    /// drive 任务结束（通道与日志已收尾）后变为 Some，此后接收环不再增长。
+    pub fn finished(&self) -> watch::Receiver<Option<Result<()>>> {
+        self.closed.subscribe()
+    }
+    pub fn idle_minutes(&self) -> u64 {
+        self.idle.as_secs() / 60
+    }
+}
+impl Attachment {
+    /// 从 from 起复制至多 max 字节，不移动共享读位置。from 早于最早可读位置时从该位置开始。
+    /// 返回实际起点、数据和当前接收尾。
+    pub fn peek(&self, from: u64, max: usize) -> (u64, Vec<u8>, u64) {
+        let c = self.session.core.lock().unwrap();
+        let start = from.clamp(c.ring.base(), c.ring.end);
+        (start, c.ring.copy(start, max), c.ring.end)
+    }
+    /// 取得接管；已由其他控制台接管时返回其序号。
+    pub fn takeover(&self) -> std::result::Result<(), u64> {
+        let mut c = self.session.core.lock().unwrap();
+        match c.console.takeover {
+            Some(other) if other != self.id => return Err(other),
+            _ => c.console.takeover = Some(self.id),
+        }
+        let _ = self.session.events.send(Event::Control {
+            takeover: c.console.takeover,
+            consoles: c.console.attached,
+        });
+        Ok(())
+    }
+    pub fn release(&self) {
+        let mut c = self.session.core.lock().unwrap();
+        if c.console.takeover == Some(self.id) {
+            c.console.takeover = None;
+            let _ = self.session.events.send(Event::Control {
+                takeover: None,
+                consoles: c.console.attached,
+            });
+        }
+    }
+    /// 提交一块人工输入并返回确认接收端。队列满时等待，背压到控制台连接。
+    /// 其他控制台接管期间拒绝；会话正在关闭或已断开时拒绝。
+    pub async fn input(&self, data: Vec<u8>) -> Result<oneshot::Receiver<Result<Ack>>> {
+        if data.is_empty() || data.len() > INPUT_MAX {
+            return Err(Error::field("input"));
+        }
+        let s = &self.session;
+        {
+            let mut c = s.core.lock().unwrap();
+            if c.closing {
+                return Err(busy(&c));
+            }
+            if let Some(e) = &c.reason {
+                return Err(closed(e));
+            }
+            if let Some(other) = c.console.takeover
+                && other != self.id
+            {
+                let mut e = console_control("takeover", None);
+                e.message = "其他控制台已接管该会话，未发送".into();
+                e.details["console"] = json!(other);
+                return Err(e);
+            }
+            // 提交时即更新输入状态，Agent 的下一次写入立即看到
+            let now = Instant::now();
+            c.console.last_input = Some(now);
+            if matches!(data.last(), Some(b'\r' | b'\n' | 3 | 4)) {
+                c.console.line_open = None
+            } else {
+                c.console.line_open.get_or_insert(now);
+            }
+        }
+        let (reply, response) = oneshot::channel();
+        s.inputs
+            .send(Pending {
+                data,
+                // 出队时按长度重新计算
+                deadline: Instant::now(),
+                by: Source::Console(self.id),
+                permit: None,
+                reply,
+                start: 0,
+                skipped: 0,
+                wait: false,
+            })
+            .await
+            // 队列在会话断开时关闭，报告断开原因而不是通道故障
+            .map_err(|_| {
+                s.closed_error()
+                    .unwrap_or_else(|| Error::stage("WORKER_EXITED", "channel", "写通道不可用"))
+            })?;
+        Ok(response)
+    }
+}
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        let s = &self.session;
+        let mut c = s.core.lock().unwrap();
+        c.console.attached -= 1;
+        if c.console.takeover == Some(self.id) {
+            c.console.takeover = None
+        }
+        if c.console.attached == 0 {
+            c.active = Instant::now()
+        }
+        let _ = s.events.send(Event::Control {
+            takeover: c.console.takeover,
+            consoles: c.console.attached,
+        });
+    }
+}
+
 impl Session {
     async fn drive(
         self: Arc<Self>,
         mut channel: Channel,
         mut seq: Sequence,
         mut commands: mpsc::Receiver<Pending>,
+        mut inputs: mpsc::Receiver<Pending>,
         reservation: Reservation,
         log: Option<Arc<Sink>>,
     ) {
@@ -845,8 +1163,20 @@ impl Session {
                         outgoing.try_send(frame).map_err(|_|channel.failure())?;
                         continue
                     }
-                    Some(mut p) = commands.recv(), if pending.is_none() && !self.stop.is_cancelled() => {
+                    // Agent 写入优先于排队的人工输入；两者共用唯一的在途写入槽
+                    Some(mut p) = async {
+                        tokio::select!{
+                            biased;
+                            Some(p) = commands.recv() => Some(p),
+                            Some(p) = inputs.recv() => Some(p),
+                            else => None
+                        }
+                    }, if pending.is_none() && !self.stop.is_cancelled() => {
                         if p.reply.is_closed(){continue}
+                        // 人工输入在队列中等待不占确认时间，出队时才开始计时
+                        if matches!(p.by,Source::Console(_)){
+                            p.deadline=Instant::now()+INPUT_MARGIN+Duration::from_millis(send_ms(&self.settings,p.data.len()));
+                        }
                         if Instant::now()>=p.deadline {
                             let _=p.reply.send(Err(Error::timeout("channel")));
                             continue
@@ -885,12 +1215,17 @@ impl Session {
                     Message::Written{ts,accepted}=>{
                         let p=pending.take().ok_or_else(protocol)?;
                         let ack=Ack{permit:p.permit,start:p.start,skipped:p.skipped,time:at};
-                        if let Some(log)=&log&&let Err(mut e)=log.append(true,ts,p.data){
+                        let head=p.data[..p.data.len().min(TX_HEAD)].to_vec();
+                        let total=p.data.len();
+                        let by_console=matches!(p.by,Source::Console(_));
+                        if let Some(log)=&log&&let Err(mut e)=log.append_tx(by_console,ts,p.data){
                             e.details["written_bytes"]=json!(accepted);
                             self.core.lock().unwrap().reason=Some(e.clone());
                             let _=p.reply.send(if p.wait{Ok(ack)}else{Err(e.clone())});
                             return Err(e)
                         }
+                        if by_console{self.core.lock().unwrap().console.tx_total+=total as u64}
+                        let _=self.events.send(Event::Tx{by:p.by,total,head});
                         let _=p.reply.send(Ok(ack));
                     }
                     Message::Fault(f)=>return Err(fault(f,&self.settings.port)),
@@ -901,6 +1236,7 @@ impl Session {
         }
         .await;
         commands.close();
+        inputs.close();
         let mut reason = io
             .as_ref()
             .err()
@@ -912,7 +1248,7 @@ impl Session {
         if let Some(p) = pending {
             let _ = p.reply.send(Err(uncertain(&self.id, &reason)));
         }
-        while let Ok(p) = commands.try_recv() {
+        while let Ok(p) = commands.try_recv().or_else(|_| inputs.try_recv()) {
             let _ = p.reply.send(Err(closed(&reason)));
         }
         reader.abort();

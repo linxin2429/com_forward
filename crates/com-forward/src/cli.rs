@@ -1,7 +1,7 @@
 use crate::{
     call,
     config::{Auth, Host, Paths, Platform},
-    credentials, http, install, profile, random, valid_id,
+    credentials, http, install, profile, random, terminal, valid_id,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
@@ -38,6 +38,7 @@ enum Action {
     Session(Sessions),
     #[command(subcommand)]
     Config(Settings),
+    Console(terminal::Console),
 }
 #[derive(Subcommand)]
 enum Profiles {
@@ -127,6 +128,7 @@ pub fn run() -> Result<()> {
     let paths = Paths::load()?;
     match cli.command {
         Action::Serve => http::serve(paths),
+        Action::Console(args) => std::process::exit(terminal::run(&paths, args)),
         Action::McpHeaders => install::mcp_headers(&paths),
         Action::Install { auto } => install::install(&paths, auto),
         Action::Uninstall => install::uninstall(&paths),
@@ -285,6 +287,7 @@ mod tests {
                 "profile",
                 "session",
                 "config",
+                "console",
                 "status",
                 "list",
                 "open",

@@ -290,17 +290,18 @@ impl<'a> Run<'a> {
             completed: vec![],
         }
     }
-    /// 经共享写入路径发送；写入未确认时补充 call_id、步骤与已完成步骤。
+    /// 经共享写入路径发送；写入未确认或被控制台仲裁拒绝时补充 call_id、步骤与已完成步骤。
     pub async fn write(&mut self, data: Vec<u8>, step: Value, command: bool) -> Result<u64> {
         let permit = self.permit.take().expect("调用期间始终持有许可");
         match self.s.submit(data, self.deadline, permit, true).await {
             Ok(ack) => {
-                self.permit = Some(ack.permit);
+                self.permit = ack.permit;
                 self.sent |= command;
                 Ok(ack.start)
             }
             Err(mut e) => {
-                if e.code == "WRITE_UNCERTAIN" {
+                // CONSOLE_CONTROL 可能发生在命令列表中途，已执行的步骤须告诉调用方
+                if matches!(e.code, "WRITE_UNCERTAIN" | "CONSOLE_CONTROL") {
                     e.details["call_id"] = json!(self.call_id);
                     e.details["step"] = step;
                     e.details["completed"] = json!(self.completed);

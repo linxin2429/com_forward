@@ -258,7 +258,10 @@ impl Logs {
 }
 enum Kind {
     Rx,
-    Tx,
+    /// console 为 true 表示人工控制台的输入
+    Tx {
+        console: bool,
+    },
     /// 服务端操作的起止标记，ts 为服务本机时间
     Mark(Value),
 }
@@ -329,7 +332,21 @@ impl Sink {
     }
     pub fn append(&self, tx: bool, ts: i64, data: Vec<u8>) -> Result<()> {
         let n = data.len();
-        self.send(if tx { Kind::Tx } else { Kind::Rx }, ts, data, n)
+        self.send(
+            if tx {
+                Kind::Tx { console: false }
+            } else {
+                Kind::Rx
+            },
+            ts,
+            data,
+            n,
+        )
+    }
+    /// 已确认的写入；人工控制台的记录带 `"by":"console"`。
+    pub fn append_tx(&self, console: bool, ts: i64, data: Vec<u8>) -> Result<()> {
+        let n = data.len();
+        self.send(Kind::Tx { console }, ts, data, n)
     }
     /// 写入 mark 记录，与 Rx、Tx 共用队列和配额。
     pub fn mark(&self, v: Value) -> Result<()> {
@@ -379,7 +396,7 @@ impl Writer {
         self.sync()
     }
     fn event(&mut self, event: Event) -> Result<()> {
-        let tx = match event.kind {
+        match event.kind {
             Kind::Mark(mut v) => {
                 // 先写出已缓存的接收片段，mark 的 seq 才能反映先后
                 self.segment()?;
@@ -389,11 +406,13 @@ impl Writer {
                 v["dir"] = json!("mark");
                 return self.record(&v);
             }
-            Kind::Tx => true,
-            Kind::Rx => false,
-        };
-        if self.mode == Mode::Binary || tx {
-            return self.line(tx, event.ts, &event.data);
+            Kind::Tx { console } => {
+                return self.line(true, event.ts, &event.data, console);
+            }
+            Kind::Rx => {}
+        }
+        if self.mode == Mode::Binary {
+            return self.line(false, event.ts, &event.data, false);
         }
         for chunk in event.data.split_inclusive(|b| *b == b'\n') {
             let mut rest = chunk;
@@ -425,13 +444,16 @@ impl Writer {
     fn segment(&mut self) -> Result<()> {
         if !self.partial.is_empty() {
             let data = std::mem::take(&mut self.partial);
-            self.line(false, self.ts, &data)?
+            self.line(false, self.ts, &data, false)?
         }
         Ok(())
     }
-    fn line(&mut self, tx: bool, ts: i64, bytes: &[u8]) -> Result<()> {
+    fn line(&mut self, tx: bool, ts: i64, bytes: &[u8], console: bool) -> Result<()> {
         self.seq += 1;
         let mut record = json!({"seq":self.seq,"ts":timestamp(ts),"dir":if tx{"tx"}else{"rx"}});
+        if console {
+            record["by"] = json!("console")
+        }
         if self.mode == Mode::Text
             && let Ok(text) = std::str::from_utf8(bytes)
         {
