@@ -150,6 +150,72 @@ pub fn replace(path: &Path, data: &[u8], visible: &mut bool) -> Result<()> {
     publish(temp, path, visible)
 }
 
+pub const DEFAULT_LOG_QUOTA_MIB: u64 = 1024;
+// 下限保证至少能容纳两个完整轮转文件（单文件 50 MiB），上限 1 TiB
+pub const LOG_QUOTA_MIB: std::ops::RangeInclusive<u64> = 128..=1 << 20;
+
+/// 服务级设置，文件可不存在。修改后需重启服务生效。
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    pub schema: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_quota_mib: Option<u64>,
+}
+impl Service {
+    pub fn log_quota_mib(&self) -> u64 {
+        self.log_quota_mib.unwrap_or(DEFAULT_LOG_QUOTA_MIB)
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.schema == 1, "不支持的服务设置版本");
+        if let Some(n) = self.log_quota_mib {
+            ensure!(
+                LOG_QUOTA_MIB.contains(&n),
+                "log_quota_mib 须在 {}～{} 之间",
+                LOG_QUOTA_MIB.start(),
+                LOG_QUOTA_MIB.end()
+            );
+        }
+        Ok(())
+    }
+}
+impl Paths {
+    pub fn service_file(&self) -> PathBuf {
+        self.config.join("service.json")
+    }
+    /// 读取 service.json，不存在时返回默认值并标记来源。
+    pub fn service(&self) -> Result<(Service, bool)> {
+        let path = self.service_file();
+        if !path.try_exists()? {
+            return Ok((
+                Service {
+                    schema: 1,
+                    log_quota_mib: None,
+                },
+                false,
+            ));
+        }
+        let file = File::open(self.private("service.json")?)?;
+        let service: Service =
+            serde_json::from_reader(std::io::BufReader::new(file)).map_err(|e| {
+                anyhow::anyhow!("service.json 格式错误，行 {} 列 {}", e.line(), e.column())
+            })?;
+        service.validate()?;
+        Ok((service, true))
+    }
+    /// 在配置锁内更新 service.json，返回更新后的设置。
+    pub fn update_service(&self, change: impl FnOnce(&mut Service)) -> Result<Service> {
+        let _lock = self.lock()?;
+        let (mut service, _) = self.service()?;
+        change(&mut service);
+        service.validate()?;
+        let mut data = serde_json::to_vec_pretty(&service)?;
+        data.push(b'\n');
+        replace(&self.service_file(), &data, &mut false)?;
+        Ok(service)
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Catalog {

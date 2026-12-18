@@ -1,4 +1,5 @@
 use crate::{Error, Result};
+use com_forward_protocol::CALL_BUDGET_MS;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -28,7 +29,7 @@ impl Encoding {
 #[derive(Deserialize, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Wait {
-    #[schemars(range(min = 0, max = 50000))]
+    #[schemars(range(min = 0, max = CALL_BUDGET_MS))]
     pub timeout_ms: Option<u64>,
     #[schemars(length(min = 1, max = 32))]
     pub until: Option<Vec<String>>,
@@ -97,7 +98,7 @@ impl Wait {
             } else {
                 0
             });
-        if timeout > 50000 {
+        if timeout > CALL_BUDGET_MS {
             return Err(Error::field(field("timeout_ms")));
         }
         let encoding = self.encoding.or(write).unwrap_or_default();
@@ -145,8 +146,9 @@ pub struct Ring {
 }
 impl Ring {
     pub fn new(cap: usize) -> Self {
+        // 按实际接收量增长，容量只是覆盖阈值，空闲会话不预占内存
         Self {
-            bytes: VecDeque::with_capacity(cap),
+            bytes: VecDeque::new(),
             cap,
             end: 0,
             position: 0,

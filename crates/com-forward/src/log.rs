@@ -117,7 +117,11 @@ fn inspect(path: &Path) -> anyhow::Result<(Value, u64)> {
     Ok((v, size))
 }
 impl Logs {
-    pub fn recover(root: PathBuf) -> anyhow::Result<Self> {
+    /// 当前总限额与已计入字节数。
+    pub fn usage(&self) -> (u64, u64) {
+        (self.quota, self.index.lock().unwrap().used)
+    }
+    pub fn recover(root: PathBuf, quota: u64) -> anyhow::Result<Self> {
         use anyhow::Context;
         config::directory(&root)?;
         let mut index = Index::default();
@@ -149,7 +153,7 @@ impl Logs {
         Ok(Self {
             root,
             index: Mutex::new(index),
-            quota: 1 << 30,
+            quota,
             rotate: 50 << 20,
         })
     }
@@ -496,7 +500,7 @@ mod tests {
     async fn text_binary_rotation_and_recovery() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("logs");
-        let mut logs = Logs::recover(path.clone()).unwrap();
+        let mut logs = Logs::recover(path.clone(), 1 << 30).unwrap();
         logs.rotate = 100;
         let logs = Arc::new(logs);
         assert!(logs.begin(metadata(), Mode::Off).await.unwrap().is_none());
@@ -532,7 +536,7 @@ mod tests {
         assert_eq!(v["complete"], true);
         v["ended_at"] = Value::Null;
         meta(&dir, &v).unwrap();
-        let restored = Logs::recover(path).unwrap();
+        let restored = Logs::recover(path, 1 << 30).unwrap();
         assert_eq!(restored.index.lock().unwrap().used, size);
         let (v, _) = inspect(&dir).unwrap();
         assert_eq!(v["complete"], false);
@@ -541,7 +545,7 @@ mod tests {
     #[tokio::test]
     async fn quota_and_queue() {
         let root = tempfile::tempdir().unwrap();
-        let mut logs = Logs::recover(root.path().join("logs")).unwrap();
+        let mut logs = Logs::recover(root.path().join("logs"), 1 << 30).unwrap();
         logs.quota = 2 * META;
         let logs = Arc::new(logs);
         let a = logs.begin(metadata(), Mode::Text).await.unwrap().unwrap();

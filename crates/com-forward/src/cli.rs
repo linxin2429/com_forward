@@ -30,6 +30,19 @@ enum Action {
     Host(Hosts),
     #[command(subcommand)]
     Session(Sessions),
+    #[command(subcommand)]
+    Config(Settings),
+}
+#[derive(Subcommand)]
+enum Settings {
+    /// 显示生效的服务设置及来源
+    Show,
+    /// 修改服务设置，重启服务后生效
+    Set {
+        /// 会话日志总限额（MiB）
+        #[arg(long)]
+        log_quota_mib: u64,
+    },
 }
 #[derive(Subcommand)]
 enum Sessions {
@@ -81,6 +94,27 @@ pub fn run() -> Result<()> {
         Action::Uninstall => install::uninstall(&paths),
         Action::Restart => install::lifecycle(&paths, "restart"),
         Action::Stop => install::lifecycle(&paths, "stop"),
+        Action::Config(Settings::Show) => {
+            let (service, from_file) = paths.service()?;
+            let source = if service.log_quota_mib.is_some() {
+                "service.json"
+            } else {
+                "默认"
+            };
+            println!("log_quota_mib\t{}\t{source}", service.log_quota_mib());
+            if !from_file {
+                println!("未找到 {}", paths.service_file().display());
+            }
+            Ok(())
+        }
+        Action::Config(Settings::Set { log_quota_mib }) => {
+            let service = paths.update_service(|s| s.log_quota_mib = Some(log_quota_mib))?;
+            println!(
+                "已保存 log_quota_mib={}，执行 com-forward restart 后生效",
+                service.log_quota_mib()
+            );
+            Ok(())
+        }
         Action::Host(hosts) => match hosts {
             Hosts::List => {
                 for (alias, h) in paths.snapshot()?.hosts {

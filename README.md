@@ -118,7 +118,7 @@ com-forward host list
 | `serial_sessions` | 查看共享会话、读位置和断开原因 |
 | `serial_close` | 释放会话，所有客户端都将失去该会话的接收缓冲区 |
 
-默认串口参数为 **115200、8N1、无流控**，会话空闲超时为 30 分钟。服务默认在本机保存收发日志。涉及口令等敏感内容时，从打开设备起就设置 `log_mode` 为 `off`。例如，将下面的端口替换为 `serial_list` 返回的目标端口，作为 `serial_open` 的参数。
+默认串口参数为 **115200、8N1、无流控**，会话空闲超时为 30 分钟。每次工具调用最多等待 50 秒，内存中保留约 2 分钟的满速接收数据（1～16 MiB）。服务默认在本机保存收发日志，所有会话合计 1 GiB，超出时删除最早结束的会话日志。用 `com-forward config set --log-quota-mib <MiB>` 调整，`com-forward restart` 后生效。涉及口令等敏感内容时，从打开设备起就设置 `log_mode` 为 `off`。例如，将下面的端口替换为 `serial_list` 返回的目标端口，作为 `serial_open` 的参数。
 
 ```json
 {"host": "lab", "port": "/dev/ttyUSB0", "baud_rate": 115200, "log_mode": "off"}

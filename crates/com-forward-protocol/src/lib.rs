@@ -2,11 +2,13 @@ mod frame;
 mod hello;
 mod message;
 mod state;
+mod timing;
 
 pub use frame::*;
 pub use hello::*;
 pub use message::*;
 pub use state::*;
+pub use timing::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireError(pub &'static str);

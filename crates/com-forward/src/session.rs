@@ -8,7 +8,9 @@ use crate::{
     ssh::{Channel, Pool},
     valid_id,
 };
-use com_forward_protocol::{Code, Fault, Frame, Message, Sequence, Settings};
+use com_forward_protocol::{
+    CALL_BUDGET, Code, Fault, Frame, HEARTBEAT_TIMEOUT, Message, PING_INTERVAL, Sequence, Settings,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,7 +25,23 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub const BUDGET: Duration = Duration::from_secs(50);
+pub const BUDGET: Duration = CALL_BUDGET;
+// 接收环至少保留这么长的满速输出：一次调用预算加上 Agent 两次调用之间的推理时间。
+const RING_RETAIN_SECS: u64 = 120;
+const RING_MIN: usize = 1 << 20;
+const RING_MAX: usize = 16 << 20;
+// 未应答 Ping 数达到该值时停发，等待心跳超时结算。
+const MAX_PINGS: usize = (HEARTBEAT_TIMEOUT.as_secs() / PING_INTERVAL.as_secs()) as usize;
+
+/// 每个字符在线路上占用的位数，含起始位。
+fn frame_bits(s: &Settings) -> u64 {
+    1 + s.bits as u64 + u64::from(s.parity != 0) + s.stop as u64
+}
+/// 按波特率计算接收环容量，满足 RING_RETAIN_SECS 的满速保留，限制在 RING_MIN～RING_MAX。
+pub fn ring_capacity(s: &Settings) -> usize {
+    let per_second = (s.baud as u64).div_ceil(frame_bits(s));
+    (per_second.saturating_mul(RING_RETAIN_SECS) as usize).clamp(RING_MIN, RING_MAX)
+}
 #[derive(Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Parity {
@@ -82,8 +100,8 @@ impl Write {
         if data.is_empty() {
             return Err(Error::field("data"));
         }
-        let bits = 1 + settings.bits + u8::from(settings.parity != 0) + settings.stop;
-        let estimate = (data.len() as u64 * bits as u64 * 1000).div_ceil(settings.baud as u64);
+        let estimate =
+            (data.len() as u64 * frame_bits(settings) * 1000).div_ceil(settings.baud as u64);
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .as_millis() as u64;
@@ -234,6 +252,9 @@ impl Registry {
             .remove(name)
             .ok_or_else(|| Error::new("HOST_UNKNOWN", "主机未登记").with(json!({"host":name})))
     }
+    pub fn log_usage(&self) -> (u64, u64) {
+        self.logs.usage()
+    }
     pub async fn list(&self, name: String, deadline: Instant) -> Result<Value> {
         let host = self.host(&name).await?;
         let mut channel = self.pool.open(&name, &host, deadline).await?;
@@ -344,6 +365,7 @@ impl Registry {
         let path = log.as_ref().map(|l| l.path.clone());
         let (commands, rx) = mpsc::channel(1);
         let opened = now();
+        let capacity = ring_capacity(&settings);
         let s = Arc::new(Session {
             id: id.clone(),
             host: args.host,
@@ -355,7 +377,7 @@ impl Registry {
             commands,
             operation: Arc::new(Semaphore::new(1)),
             core: Mutex::new(Core {
-                ring: Ring::new(1 << 20),
+                ring: Ring::new(capacity),
                 last_call: opened,
                 active: Instant::now(),
                 reason: None,
@@ -682,7 +704,7 @@ impl Session {
         });
         let mut pending: Option<Pending> = None;
         let mut pings = std::collections::VecDeque::new();
-        let mut tick = Instant::now() + Duration::from_secs(10);
+        let mut tick = Instant::now() + PING_INTERVAL;
         let mut closing = None;
         let mut stopped = false;
         let mut log_done = log.as_ref().map(|l| l.done.clone());
@@ -697,7 +719,7 @@ impl Session {
                     closing=Some(Instant::now()+BUDGET);
                     outgoing.try_send(request(&mut seq,Message::Close)?).map_err(|_|channel.failure())?;
                 }
-                let ping_deadline=pings.front().map(|&(_,t)|t+Duration::from_secs(30));
+                let ping_deadline=pings.front().map(|&(_,t)|t+HEARTBEAT_TIMEOUT);
                 let deadline=closing.or_else(||pending.as_ref().map(|p|p.deadline));
                 // 先结算截止前已读完的帧，持续 Rx 时仍按节拍发送心跳。
                 let buffered=!incoming.is_empty();
@@ -721,10 +743,10 @@ impl Session {
                     _ = sleep_until(ping_deadline.unwrap_or(tick)), if !buffered && closing.is_none() && ping_deadline.is_some() => {
                         return Err(heartbeat_timeout())
                     }
-                    _ = sleep_until(tick), if closing.is_none() && pings.len()<3 => {
+                    _ = sleep_until(tick), if closing.is_none() && pings.len()<MAX_PINGS => {
                         let frame=request(&mut seq,Message::Ping)?;
                         pings.push_back((frame.id,tick));
-                        tick+=Duration::from_secs(10);
+                        tick+=PING_INTERVAL;
                         outgoing.try_send(frame).map_err(|_|channel.failure())?;
                         continue
                     }
@@ -823,5 +845,38 @@ impl Session {
         }
         self.core.lock().unwrap().reason = Some(reason);
         self.closed.send_replace(Some(result));
+    }
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    fn settings(baud: u32, bits: u8, parity: u8, stop: u8) -> Settings {
+        Settings {
+            port: "/dev/ttyUSB0".into(),
+            baud,
+            bits,
+            parity,
+            stop,
+        }
+    }
+    #[test]
+    fn ring_keeps_two_minutes_within_bounds() {
+        for (s, expected) in [
+            // 低速设备取下限
+            (settings(9600, 8, 0, 1), RING_MIN),
+            // 115200 8N1 每秒 11520 字节，保留 120 秒
+            (settings(115200, 8, 0, 1), 11520 * 120),
+            // 校验位和 2 个停止位使每字符 12 位
+            (settings(115200, 8, 2, 2), 9600 * 120),
+            (settings(921600, 8, 0, 1), 92160 * 120),
+            // 超高速取上限
+            (settings(3_000_000, 8, 0, 1), RING_MAX),
+            (settings(u32::MAX, 5, 0, 1), RING_MAX),
+        ] {
+            assert_eq!(ring_capacity(&s), expected, "baud {}", s.baud);
+        }
+        assert_eq!(MAX_PINGS, 3);
     }
 }

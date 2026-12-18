@@ -4,6 +4,7 @@ use crate::{
     random,
 };
 use anyhow::{Context, Result, bail, ensure};
+use com_forward_protocol::CALL_BUDGET;
 use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -162,7 +163,8 @@ pub fn mcp_headers(paths: &Paths) -> Result<()> {
 pub fn admin(paths: &Paths, route: &str) -> Result<Value> {
     let mut stream = TcpStream::connect_timeout(&ADDRESS.parse()?, Duration::from_secs(2))?;
     let pid = owner(paths)?;
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    // 管理关闭最多等一次调用预算，再留 10 秒传输余量
+    stream.set_read_timeout(Some(CALL_BUDGET + Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let (method, body) = if route.ends_with("/close") {
         ("POST", "{}")
@@ -560,6 +562,20 @@ mod tests {
     use crate::config::{Auth, Host};
     use serde_json::json;
 
+    #[test]
+    fn unit_stop_timeout_covers_shutdown() {
+        // systemd 必须在服务停机预算和强制回收之后再留 10 秒，否则会在确认未结算前 SIGKILL
+        let unit = include_str!("../../../packaging/com-forward.service");
+        let value = unit
+            .lines()
+            .find_map(|l| l.strip_prefix("TimeoutStopSec="))
+            .and_then(|v| v.strip_suffix('s'))
+            .and_then(|v| v.parse::<u64>().ok())
+            .expect("unit 缺少以秒为单位的 TimeoutStopSec");
+        let need = crate::http::SHUTDOWN + crate::http::FORCE_STOP + Duration::from_secs(10);
+        assert!(Duration::from_secs(value) >= need, "{value}s < {need:?}");
+    }
+
     fn fixture(root: &Path) -> Paths {
         let home = root.join("home with spaces %$");
         Paths {
@@ -687,5 +703,48 @@ mod tests {
         fs::remove_file(&file).unwrap();
         symlink(paths.config.join("token"), file).unwrap();
         assert!(paths.private("hosts.json").is_err());
+    }
+    #[test]
+    fn service_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fixture(dir.path());
+        initialize(&paths).unwrap();
+        // 文件不存在时使用默认值
+        let (service, from_file) = paths.service().unwrap();
+        assert!(!from_file);
+        assert_eq!(service.log_quota_mib(), config::DEFAULT_LOG_QUOTA_MIB);
+        // 越界值被拒绝且不落盘
+        for bad in [127, (1 << 20) + 1] {
+            assert!(
+                paths
+                    .update_service(|s| s.log_quota_mib = Some(bad))
+                    .is_err()
+            );
+            assert!(!paths.service_file().exists());
+        }
+        paths
+            .update_service(|s| s.log_quota_mib = Some(4096))
+            .unwrap();
+        let (service, from_file) = paths.service().unwrap();
+        assert!(from_file);
+        assert_eq!(service.log_quota_mib(), 4096);
+        let mode = fs::metadata(paths.service_file())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o600);
+        // 未知字段、错误版本、越界值和符号链接都拒绝启动
+        let file = paths.service_file();
+        for invalid in [
+            r#"{"schema":1,"log_quota_mib":2048,"extra":1}"#,
+            r#"{"schema":2}"#,
+            r#"{"schema":1,"log_quota_mib":1}"#,
+        ] {
+            fs::write(&file, invalid).unwrap();
+            assert!(paths.service().is_err(), "{invalid}");
+        }
+        fs::remove_file(&file).unwrap();
+        symlink(paths.config.join("token"), &file).unwrap();
+        assert!(paths.service().is_err());
     }
 }

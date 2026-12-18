@@ -1,6 +1,6 @@
 use super::*;
 use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits};
-use std::{fs, os::unix::fs::FileTypeExt, path::Path, time::Duration};
+use std::{fs, os::unix::fs::FileTypeExt, path::Path};
 
 pub(crate) type Port = serialport::TTYPort;
 
@@ -81,7 +81,7 @@ pub(super) fn open(name: &str, s: &Settings, _stop: Stop) -> PortResult<(Port, P
         .flow_control(FlowControl::None)
         .preserve_dtr_on_open()
         .exclusive(true)
-        .timeout(Duration::from_millis(100))
+        .timeout(READ_POLL)
         .open_native()
         .map_err(serial_error)?;
     if !read.exclusive()
@@ -94,9 +94,7 @@ pub(super) fn open(name: &str, s: &Settings, _stop: Stop) -> PortResult<(Port, P
         return Err(fault(Code::SerialFailed, "open: serial settings mismatch"));
     }
     let mut write = read.try_clone_native().map_err(serial_error)?;
-    write
-        .set_timeout(Duration::from_secs(50))
-        .map_err(serial_error)?;
+    write.set_timeout(WRITE_LIMIT).map_err(serial_error)?;
     Ok((read, write))
 }
 

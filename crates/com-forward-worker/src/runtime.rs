@@ -2,7 +2,7 @@ use crate::{
     executable_hash, pipe,
     ports::{self, PortResult, Stop, fault, io_fault},
 };
-use com_forward_protocol::{Code, Fault, Frame, Hello, Message, PortInfo, Sequence};
+use com_forward_protocol::{Code, Fault, Frame, Hello, Message, PortInfo, Sequence, WRITE_LIMIT};
 use std::{
     io::{self, Read, Write},
     sync::{
@@ -14,7 +14,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const WRITE_LIMIT: Duration = Duration::from_secs(50);
 const GRACE: Duration = Duration::from_secs(1);
 const QUEUE_BYTES: usize = 2 * 1024 * 1024;
 const QUEUE_FRAMES: usize = 64;

@@ -11,7 +11,7 @@
 | `~/.local/bin/com-forward`、`~/.local/bin/com-forward-askpass` | 指向当前发布目录内同一可执行程序的链接，由 argv[0] 分派 |
 | `$XDG_DATA_HOME/com-forward/releases/<version>/` | `com-forward`、`workers/linux-x64/com-forward-worker`、`workers/windows-x64/com-forward-worker.exe`、`manifest.json`。本机程序 0700，Worker 作为上传文件保存 |
 | `$XDG_DATA_HOME/com-forward/current` | 原子切换到已验证的版本目录，服务运行期间固定解析后的发布目录 |
-| `$XDG_CONFIG_HOME/com-forward/` | `hosts.json`、`known_hosts`、`token`、`config.lock`、`install.lock`，均 0600 |
+| `$XDG_CONFIG_HOME/com-forward/` | `hosts.json`、`known_hosts`、`token`、`config.lock`、`install.lock`，可选的 `service.json`，均 0600 |
 | `$XDG_CONFIG_HOME/systemd/user/com-forward.service` | 安装时生成的用户 unit，ExecStart 使用绝对程序路径并正确转义 |
 | `$XDG_RUNTIME_DIR/com-forward/` | 服务单例锁、主连接套接字和登记检查暂存入口 |
 | `$XDG_STATE_HOME/com-forward/logs/` | [会话目录与容量管理](0009-logging.md) |
@@ -78,6 +78,8 @@ claude plugin uninstall com-forward@com-forward --scope user
 | `host list` | 离线读快照，输出别名、平台、地址、端口、用户和认证方式，隐藏引用和密码 |
 | `host remove <alias>` | 删除登记及其独占的 Secret Service 条目，保留 known_hosts 和用户密钥文件 |
 | `status`、`session list`、`session close <session_id>` | 访问下述管理接口，close 为强制关闭 |
+| `config show` | 离线读取 service.json，输出生效值及来源（service.json 或默认） |
+| `config set --log-quota-mib <n>` | 在 config.lock 下校验并原子写入 service.json，提示执行 restart 后生效 |
 | `serve` | 用户服务前台主进程，运行到停机信号，不再派生服务实例 |
 
 别名匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,62}`。address 为 IPv4、无方括号的 IPv6 或合法 ASCII DNS 主机名，不接受协议、内嵌用户、端口或选项。端口 1～65535，默认 22。user 为非空用户名，拒绝控制字符和选项注入，带空格用户名作为一个值传递。platform 只取 linux-x64、windows-x64。CLI 成功退出 0，解析或用法错误 2，其他失败 1，诊断写 stderr。服务不可达直接报告并提供 unit 状态，不能自行启动第二个服务。
@@ -108,6 +110,8 @@ claude plugin uninstall com-forward@com-forward --scope user
 
 第三种变体为 `{"kind":"key","identity_file":"/home/example/.ssh/lab_ed25519"}`，仅该模式要求 --identity-file，保存校验后的绝对路径，不复制私钥。密码模式必须从控制终端无回显读取，拒绝空值、NUL 和换行。Secret Service 使用 `application=com-forward` 和 `credential_ref=cf_<随机128位小写hex>` 唯一定位，别名用于用户可读标签，禁止按别名模糊检索。
 
+`service.json` 保存服务级设置，安装器不创建，不存在时全部取默认值。格式为 `{"schema":1,"log_quota_mib":1024}`，log_quota_mib 可省略，范围 128～1048576，默认 1024，含义见 [0009](0009-logging.md)。拒绝未知字段和版本，文件须通过与其他配置相同的所有者、权限和链接检查，否则服务启动失败。服务只在启动时读取。降低限额后，超出部分在下次申请日志空间时按已结束会话的先后清理。
+
 ### 写入事务与并发修改
 
 1. 修改时持有 config.lock 独占文件锁并重新读取完整配置。host add 生成全新引用并暂存凭据，使用 [登记检查](0007-ssh.md) 的临时信任文件。连接失败时删除本次暂存项，不发表登记或信任；清理失败同时报告引用供定位。
@@ -121,7 +125,7 @@ claude plugin uninstall com-forward@com-forward --scope user
 
 | 方法与相对路径 | 输入 | 结果 |
 | --- | --- | --- |
-| GET /status | 无正文 | `{version,pid,started_at,open_sessions,closed_sessions,masters}`，masters 为活主连接数，含空闲 |
+| GET /status | 无正文 | `{version,pid,started_at,open_sessions,closed_sessions,masters,log_quota_bytes,log_used_bytes}`，masters 为活主连接数，含空闲。后两项为本次启动生效的日志限额和已计入字节 |
 | GET /sessions | 无正文 | 与 serial_sessions 同一快照和 SessionInfo |
 | POST /sessions/{session_id}/close | JSON 空对象 | 与 serial_close 同一释放结果 |
 

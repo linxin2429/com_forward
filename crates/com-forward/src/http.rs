@@ -16,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use com_forward_protocol::CALL_BUDGET;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler,
     model::{
@@ -35,6 +36,10 @@ use subtle::ConstantTimeEq;
 use tokio::time::{Instant, timeout, timeout_at};
 
 pub const ADDRESS: &str = "127.0.0.1:17836";
+// 停机：已提交的写入最多等满一次调用预算取得确认，再留 5 秒关闭通道、刷新日志和退出主连接。
+pub const SHUTDOWN: Duration = Duration::from_secs(CALL_BUDGET.as_secs() + 5);
+// 停机超时后运行时强制回收任务的时间。systemd 的 TimeoutStopSec 须再多留 10 秒。
+pub const FORCE_STOP: Duration = Duration::from_secs(5);
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Empty {}
@@ -313,8 +318,9 @@ impl IntoResponse for Error {
 async fn status(State(r): State<Arc<Registry>>) -> Json<Value> {
     let sessions = r.sessions();
     let open = sessions.iter().filter(|s| s["state"] == "open").count();
+    let (quota, used) = r.log_usage();
     Json(
-        json!({"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"started_at":r.started,"open_sessions":open,"closed_sessions":sessions.len()-open,"masters":r.pool.count()}),
+        json!({"version":env!("CARGO_PKG_VERSION"),"pid":std::process::id(),"started_at":r.started,"open_sessions":open,"closed_sessions":sessions.len()-open,"masters":r.pool.count(),"log_quota_bytes":quota,"log_used_bytes":used}),
     )
 }
 async fn sessions(State(r): State<Arc<Registry>>) -> Json<Value> {
@@ -371,7 +377,8 @@ pub fn serve(paths: Paths) -> anyhow::Result<()> {
     let hashes = install::verify(&release)?;
     let pool = Pool::new(paths.clone(), Programs::default(), release, hashes);
     config::directory(paths.logs.parent().unwrap())?;
-    let logs = Logs::recover(paths.logs.clone())?;
+    let (service, _) = paths.service()?;
+    let logs = Logs::recover(paths.logs.clone(), service.log_quota_mib() << 20)?;
     let r = Registry::new(paths, pool, logs);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -391,14 +398,14 @@ pub fn serve(paths: Paths) -> anyhow::Result<()> {
             _=term.recv()=>{}
             _=interrupt.recv()=>{}
         }
-        timeout(Duration::from_secs(55), async {
+        timeout(SHUTDOWN, async {
             r.shutdown().await?;
             task.await??;
             Ok::<_, anyhow::Error>(())
         })
         .await?
     });
-    runtime.shutdown_timeout(Duration::from_secs(5));
+    runtime.shutdown_timeout(FORCE_STOP);
     result
 }
 #[cfg(test)]

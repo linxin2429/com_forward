@@ -1,9 +1,13 @@
-use com_forward_protocol::{Code, Fault, PortInfo, Settings};
+use com_forward_protocol::{Code, Fault, PortInfo, Settings, WRITE_LIMIT};
 use std::{
     collections::BTreeMap,
     io,
     sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
+
+// 串口读调用的最长阻塞时间，决定停止标志的响应延迟和 Rx 的最大合并延迟。
+const READ_POLL: Duration = Duration::from_millis(100);
 
 #[cfg(target_os = "linux")]
 mod linux;

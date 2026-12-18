@@ -4,7 +4,7 @@ use crate::{
     config::{Auth, Host, Paths, Platform},
     random,
 };
-use com_forward_protocol::Hello;
+use com_forward_protocol::{CALL_BUDGET, Hello};
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -23,8 +23,12 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+// 主连接退出等待。
 const STOP: Duration = Duration::from_secs(5);
+// 最后一个租约归还后保留主连接的时间，在重新认证成本和长期占用之间取舍。
 const IDLE: Duration = Duration::from_secs(600);
+// CLI 登记时需要人工确认指纹和输入口令，比工具调用预算宽松。
+const ENROLL: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub(crate) struct Programs {
@@ -481,7 +485,7 @@ impl Generation {
         let cancel = CancellationToken::new();
         let startup = self
             .target
-            .start(Instant::now() + Duration::from_secs(50), cancel.clone());
+            .start(Instant::now() + CALL_BUDGET, cancel.clone());
         tokio::pin!(startup);
         let mut child = loop {
             tokio::select! {
@@ -856,10 +860,7 @@ pub(crate) async fn enroll(paths: &Paths, alias: &str, host: &Host, trust: &Path
         programs: Programs::default(),
     };
     let mut process = target
-        .start(
-            Instant::now() + Duration::from_secs(120),
-            CancellationToken::new(),
-        )
+        .start(Instant::now() + ENROLL, CancellationToken::new())
         .await?;
     target.stop(&mut process).await?;
     if dir

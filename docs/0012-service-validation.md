@@ -38,6 +38,24 @@ Ubuntu 24.04 x64，Intel Core i5-10400，12 个逻辑 CPU，约 15 GiB 内存。
 | 安装和配置 | 临时目录验证私有模式、配置锁、重复键、替换、符号链接拒绝、重复初始化保留 Token、版本目录、入口链接、同版本内容冲突和 Worker 摘要 |
 | make package | Linux Worker 无动态解释器和 NEEDED 项。Windows Worker 的导入表通过系统 DLL 清单检查。解压比对、重算两个摘要、Linux Worker Hello、CLI 版本和离线空主机列表、tar.gz 校验通过 |
 
+## 2026-12-18 客户端工具超时实测
+
+为确认 [单次调用预算](0002-architecture.md) 的依据，用 `tests/client_timeout.py` 启动只含 sleep 工具的 Streamable HTTP MCP 服务，在两个客户端中分别让模型调用一次指定秒数的 sleep，每个时长独立进程。服务端记录调用开始、结束及回写是否成功。客户端使用本机默认配置，仅为探针服务指定地址和免审批，未设置超时参数。Claude Code 使用 `claude -p` 非交互模式，交互模式未单独测量。
+
+```bash
+python3 -I tests/client_timeout.py 17899 events.jsonl
+```
+
+| 客户端 | 成功 | 失败及提示 |
+| --- | --- | --- |
+| Claude Code 2.1.352 | 2、55、58 秒 | 62、65、125、310、610 秒均在约 60 秒时返回 “The operation timed out.” |
+| Claude Code 2.1.352，`MCP_TOOL_TIMEOUT=200000` | 125 秒 | 无 |
+| Codex CLI 0.178.0 | 2、45、55、65、125 秒 | 310 秒在 300 秒时返回 “timed out awaiting tools/call after 300s” |
+
+- Claude Code 的默认截断点在 58～62 秒之间，可由环境变量放宽。Codex 默认 300 秒。
+- 两个客户端超时都未发送 `notifications/cancelled`。服务端 sleep 照常结束，回写时才发现连接已断开。对 com-forward 而言，超过客户端上限的读取会在服务端照常提交并移动共享读位置，但结果无人接收。
+- 因此 50 秒预算按 Claude Code 默认值留 10 秒余量，保持不变。用户放宽客户端超时不能使服务延长单次等待，长等待由调用方分次续读。
+
 ## 性能采样
 
 在单独的源码副本使用已有 Cargo 下载缓存和空 target，以 /usr/bin/time 计量 make check 的墙钟秒数。初次为 47.32 秒。开发期间的采样包含 mock 进程和 PTY。普通修改只变动服务 lib.rs 的一处错误消息。

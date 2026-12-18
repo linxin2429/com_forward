@@ -56,9 +56,9 @@ fn configure(handle: HANDLE, s: &Settings) -> io::Result<()> {
     let timeout = COMMTIMEOUTS {
         ReadIntervalTimeout: u32::MAX,
         ReadTotalTimeoutMultiplier: u32::MAX,
-        ReadTotalTimeoutConstant: 100,
+        ReadTotalTimeoutConstant: READ_POLL.as_millis() as u32,
         WriteTotalTimeoutMultiplier: 0,
-        WriteTotalTimeoutConstant: 50000,
+        WriteTotalTimeoutConstant: WRITE_LIMIT.as_millis() as u32,
     };
     unsafe {
         check(SetCommState(handle, &dcb))?;
@@ -128,7 +128,7 @@ impl Port {
                 return Err(e);
             }
             loop {
-                match unsafe { WaitForSingleObject(op.hEvent, 100) } {
+                match unsafe { WaitForSingleObject(op.hEvent, READ_POLL.as_millis() as u32) } {
                     WAIT_OBJECT_0 => break,
                     WAIT_TIMEOUT if !self.stop.load(Ordering::Acquire) => continue,
                     _ => {

@@ -53,7 +53,8 @@ impl Fixture {
             root.into(),
             HashMap::from([("windows-x64".to_string(), [1; 32])]),
         );
-        let logs = Logs::recover(paths.logs.clone()).unwrap();
+        // 非默认限额，用于确认 status 报告的是实际生效值
+        let logs = Logs::recover(paths.logs.clone(), 512 << 20).unwrap();
         Self {
             dir,
             api: Api(Registry::new(paths, pool, logs), false),
@@ -134,6 +135,8 @@ async fn shared_http() {
         assert_eq!(request(port,"POST","/mcp",AUTH,&notification.to_string()).await.0,202);
         let list=rpc(port,"tools/list",json!({})).await;
         assert_eq!(list["tools"].as_array().unwrap().len(),7);
+        let read_schema=list["tools"].as_array().unwrap().iter().find(|t|t["name"]=="serial_read").unwrap();
+        assert_eq!(read_schema["inputSchema"]["properties"]["timeout_ms"]["maximum"],com_forward_protocol::CALL_BUDGET_MS,"{read_schema}");
         for tool in list["tools"].as_array().unwrap(){
             assert_eq!(tool["inputSchema"]["additionalProperties"],false);
             assert!(include_str!("../../../docs/0003-mcp.md").contains(&format!("| {} | {} |",tool["name"].as_str().unwrap(),tool["description"].as_str().unwrap())));
@@ -165,6 +168,11 @@ async fn shared_http() {
         assert_eq!(call(port,"serial_read",json!({"session_id":id})).await["code"],"SESSION_NOT_FOUND");
         let path=format!("/admin/v1/sessions/{}/close",b.unwrap()["session_id"].as_str().unwrap());
         assert_eq!(request(port,"POST",&path,AUTH,"{}").await.0,200);
+        let (code,text)=request(port,"GET","/admin/v1/status",AUTH,"").await;
+        assert_eq!(code,200,"{text}");
+        let status:serde_json::Value=serde_json::from_str(&text).unwrap();
+        assert_eq!(status["log_quota_bytes"],512u64<<20,"{status}");
+        assert_eq!(status["log_used_bytes"],0,"{status}");
         assert_eq!(fs::read_dir(&f.api.0.paths.logs).unwrap().count(),0);
         f.api.0.shutdown().await.unwrap();
         assert_eq!(f.events("exit"),1);
