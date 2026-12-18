@@ -1,0 +1,8 @@
+{
+  "version": "0.3.0",
+  "protocol": 2,
+  "workers": {
+    "linux-x64": "e18d0d34c022d327224cbd23c577c264283f654b2c8e28718a40cc89d3b2d80d",
+    "windows-x64": "fa16ac49658066051d5c19c4f9aa6e577603ab11c2044921b18100f09b9b169d"
+  }
+}
