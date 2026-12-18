@@ -70,9 +70,9 @@ rustup target add --toolchain 1.100.1 x86_64-unknown-linux-musl x86_64-pc-window
 make package
 (
   cd target/dist &&
-  sha256sum -c com-forward-0.1.2-linux-x64.tar.gz.sha256 &&
-  tar -xzf com-forward-0.1.2-linux-x64.tar.gz &&
-  ./com-forward-0.1.2-linux-x64/com-forward install
+  sha256sum -c com-forward-0.2.0-linux-x64.tar.gz.sha256 &&
+  tar -xzf com-forward-0.2.0-linux-x64.tar.gz &&
+  ./com-forward-0.2.0-linux-x64/com-forward install
 )
 ```
 

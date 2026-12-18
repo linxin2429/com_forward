@@ -466,7 +466,7 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "com-forward"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -496,11 +496,11 @@ dependencies = [
 
 [[package]]
 name = "com-forward-protocol"
-version = "0.1.2"
+version = "0.2.0"
 
 [[package]]
 name = "com-forward-worker"
-version = "0.1.2"
+version = "0.2.0"
 dependencies = [
  "com-forward-protocol",
  "nix 0.31.4",

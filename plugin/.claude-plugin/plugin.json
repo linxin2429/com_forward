@@ -1,6 +1,6 @@
 {
   "name": "com-forward",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "author": { "name": "com-forward" },
   "description": "通过本机 com-forward 服务访问已登记主机的串口。",
   "hooks": "./hooks/claude.json",

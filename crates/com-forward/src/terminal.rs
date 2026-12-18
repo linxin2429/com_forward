@@ -347,7 +347,7 @@ fn attach(paths: &Paths, args: Console) -> Result<i32> {
     restore();
     if code == 0 {
         eprintln!(
-            "[com-forward] 已断开控制台。会话 {id} 仍在运行：没有控制台附着且无调用 {idle} 分钟后释放，立即释放用 com-forward close --session-id {id}。"
+            "[com-forward] 已断开控制台。会话 {id} 仍在运行：没有控制台附着且无调用 {idle} 分钟后释放，立即释放用 com-forward session close {id}。"
         );
     }
     Ok(code)
