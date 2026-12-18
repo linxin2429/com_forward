@@ -29,6 +29,22 @@ const STOP: Duration = Duration::from_secs(5);
 const IDLE: Duration = Duration::from_secs(600);
 // CLI 登记时需要人工确认指纹和输入口令，比工具调用预算宽松。
 const ENROLL: Duration = Duration::from_secs(120);
+// 每代主连接最多删除的远端旧 Worker 数，其余留给下一代，限制首次打开的额外耗时。
+const PRUNE_LIMIT: usize = 16;
+const WORKER_PREFIX: &str = "com-forward-worker-";
+
+/// 判断远端文件名是否为同平台、其他摘要的 Worker：前缀 + 64 位小写十六进制 + 与当前文件相同的后缀。
+/// 上传中的 `.tmp-` 临时文件更长，不会匹配。
+fn stale_worker(current: &str, line: &[u8]) -> bool {
+    let digits = WORKER_PREFIX.len()..WORKER_PREFIX.len() + 64;
+    line.len() == current.len()
+        && line != current.as_bytes()
+        && line.starts_with(WORKER_PREFIX.as_bytes())
+        && line[digits.clone()]
+            .iter()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && line[digits.end..] == current.as_bytes()[digits.end..]
+}
 
 #[derive(Clone)]
 pub(crate) struct Programs {
@@ -54,7 +70,7 @@ struct Target {
 }
 fn fail(stage: &str, message: &str) -> Error {
     let code = match stage {
-        "stat" | "put" | "chmod" | "rename" | "exec" | "cleanup" => "DEPLOY_FAILED",
+        "stat" | "put" | "chmod" | "rename" | "exec" | "cleanup" | "prune" => "DEPLOY_FAILED",
         _ => "SSH_FAILED",
     };
     Error::stage(code, stage, message)
@@ -73,7 +89,10 @@ fn option(c: &mut Command, s: &str) {
 }
 impl Target {
     fn command(&self, stage: &str) -> Result<Command> {
-        let sftp = matches!(stage, "stat" | "put" | "chmod" | "rename" | "cleanup");
+        let sftp = matches!(
+            stage,
+            "stat" | "put" | "chmod" | "rename" | "cleanup" | "prune"
+        );
         let mut c = Command::new(if sftp {
             &self.programs.sftp
         } else {
@@ -658,7 +677,7 @@ impl Pool {
         let target = &lease.0.target;
         let hash = self.hashes[host.platform.name()];
         let name = format!(
-            "com-forward-worker-{}{}",
+            "{WORKER_PREFIX}{}{}",
             hex::encode(hash),
             if host.platform == Platform::Windows {
                 ".exe"
@@ -667,12 +686,13 @@ impl Pool {
             }
         );
         let cwd = self.release.join("workers").join(host.platform.name());
+        let mut stale = vec![];
         {
             let mut deployed = timeout_at(deadline, lease.0.deployed.lock())
                 .await
                 .map_err(|_| Error::timeout("stat"))?;
             if !*deployed {
-                target.deploy(&cwd, &name, deadline).await?;
+                stale = target.deploy(&cwd, &name, deadline).await?;
                 *deployed = true;
             }
         }
@@ -680,10 +700,10 @@ impl Pool {
         if result.is_err() {
             *lease.0.deployed.lock().await = false
         }
-        Ok(Channel {
-            child: result?,
-            lease,
-        })
+        let child = result?;
+        // 当前 Worker 已握手成功后再删旧文件
+        target.prune(&cwd, &name, &stale, deadline).await;
+        Ok(Channel { child, lease })
     }
 }
 pub(crate) struct Channel {
@@ -711,6 +731,8 @@ impl Target {
             Err(fail("check", "主连接套接字已丢失"))
         }
     }
+    /// 执行一行 sftp 批命令，逐行流式比对输出，返回是否有与 name 完全相同的行，以及最多
+    /// PRUNE_LIMIT 个同平台旧 Worker 文件名。每行最多缓存 name 长度加一个字节，不保存完整文件列表。
     async fn batch(
         &self,
         stage: &'static str,
@@ -718,7 +740,7 @@ impl Target {
         line: &str,
         name: &str,
         deadline: Instant,
-    ) -> Result<bool> {
+    ) -> Result<(bool, Vec<String>)> {
         self.ensure_socket()?;
         let mut cmd = self.command(stage)?;
         cmd.current_dir(cwd);
@@ -729,7 +751,8 @@ impl Target {
             drop(stdin);
             let mut stdout = process.output.take().unwrap();
             let mut found = false;
-            let mut offset = 0;
+            let mut stale = vec![];
+            let mut current = Vec::with_capacity(name.len() + 1);
             let mut buf = [0; 8192];
             loop {
                 let n = stdout.read(&mut buf).await?;
@@ -738,18 +761,21 @@ impl Target {
                 }
                 for &b in &buf[..n] {
                     if b == b'\n' {
-                        found |= offset == name.len();
-                        offset = 0;
-                    } else if name.as_bytes().get(offset) == Some(&b) {
-                        offset += 1
-                    } else {
-                        offset = name.len() + 1
+                        if current == name.as_bytes() {
+                            found = true
+                        } else if stale.len() < PRUNE_LIMIT && stale_worker(name, &current) {
+                            // stale_worker 已限定为 ASCII
+                            stale.push(String::from_utf8(current.clone()).unwrap())
+                        }
+                        current.clear();
+                    } else if current.len() <= name.len() {
+                        current.push(b)
                     }
                 }
             }
-            Ok::<_, io::Error>(found)
+            Ok::<_, io::Error>((found, stale))
         };
-        let found = match timeout_at(deadline, io).await {
+        let listing = match timeout_at(deadline, io).await {
             Ok(r) => r,
             Err(_) => {
                 process.kill().await;
@@ -757,11 +783,13 @@ impl Target {
             }
         };
         process.finish(deadline).await?;
-        found.map_err(|e| fail(stage, &e.to_string()))
+        listing.map_err(|e| fail(stage, &e.to_string()))
     }
-    async fn deploy(&self, cwd: &Path, name: &str, deadline: Instant) -> Result<()> {
-        if self.batch("stat", cwd, "ls -1", name, deadline).await? {
-            return Ok(());
+    /// 确保当前 Worker 存在，返回远端同平台的旧 Worker 文件名，供握手成功后清理。
+    async fn deploy(&self, cwd: &Path, name: &str, deadline: Instant) -> Result<Vec<String>> {
+        let (found, stale) = self.batch("stat", cwd, "ls -1", name, deadline).await?;
+        if found {
+            return Ok(stale);
         }
         let temp = format!("{name}.tmp-{}", random::<12>());
         let upload: Result<()> = async {
@@ -797,7 +825,25 @@ impl Target {
             }
             return Err(e);
         }
-        Ok(())
+        Ok(stale)
+    }
+    /// 删除远端旧 Worker。这是顺带的维护，失败不影响本次打开，只写运行日志，下一代主连接重新列出后重试。
+    /// 另一实例正在运行的 Worker 在 Windows 上无法删除，属于预期失败。
+    async fn prune(&self, cwd: &Path, name: &str, stale: &[String], deadline: Instant) {
+        let deadline = deadline.min(Instant::now() + STOP);
+        let quiet = std::env::var("COM_FORWARD_LOG_LEVEL").as_deref() == Ok("error");
+        for file in stale {
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Err(e) = self
+                .batch("prune", cwd, &format!("rm {file}"), name, deadline)
+                .await
+                && !quiet
+            {
+                eprintln!("{} 未能删除旧 Worker {file}：{}", self.alias, e.code);
+            }
+        }
     }
     async fn exec(&self, name: &str, hash: [u8; 32], deadline: Instant) -> Result<Process> {
         self.ensure_socket()?;

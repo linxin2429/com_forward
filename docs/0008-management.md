@@ -9,7 +9,7 @@
 | 位置 | 内容与权限 |
 | --- | --- |
 | `~/.local/bin/com-forward`、`~/.local/bin/com-forward-askpass` | 指向当前发布目录内同一可执行程序的链接，由 argv[0] 分派 |
-| `$XDG_DATA_HOME/com-forward/releases/<version>/` | `com-forward`、`workers/linux-x64/com-forward-worker`、`workers/windows-x64/com-forward-worker.exe`、`manifest.json`。本机程序 0700，Worker 作为上传文件保存 |
+| `$XDG_DATA_HOME/com-forward/releases/<version>/` | `com-forward`、`workers/linux-x64/com-forward-worker`、`workers/windows-x64/com-forward-worker.exe`、`manifest.json`。本机程序 0700，Worker 作为上传文件保存。安装成功后只保留当前版本 |
 | `$XDG_DATA_HOME/com-forward/current` | 原子切换到已验证的版本目录，服务运行期间固定解析后的发布目录 |
 | `$XDG_CONFIG_HOME/com-forward/` | `hosts.json`、`known_hosts`、`token`、`config.lock`、`install.lock`，可选的 `service.json`、`bindings.json`，均 0600；`profiles/<name>.json` 目录 0700、文件 0600 |
 | `$XDG_CONFIG_HOME/systemd/user/com-forward.service` | 安装时生成的用户 unit，ExecStart 使用绝对程序路径并正确转义 |
@@ -40,7 +40,8 @@ CLI 发送管理令牌前，通过用户 systemd 取得服务 MainPID，将 `/pr
 2. 在目标文件系统暂存发布目录和 unit，校验后改名。首次安装生成入口链接。升级前停止旧服务，说明升级会结束现有会话。原子切换 current 和 unit，执行 `systemctl --user daemon-reload`、`systemctl --user enable --now com-forward.service`。同版本同内容重装不重置凭据。同名目标仅更新本安装所管理的内容。
 3. unit 使用 `Type=simple`、`ExecStart=<绝对路径> serve`、`UMask=0077`、`Restart=on-failure`、`RestartSec=3s`、`KillMode=mixed`、`TimeoutStopSec=70s`、`WantedBy=default.target`。登录自启，不启用 linger。SIGTERM 由服务先执行 [停机次序](0002-architecture.md)，超时后 systemd 清理整个控制组。
 4. 以管理 status 验证运行版本和地址后才报告成功，打印 MCP URL、Token 文件路径和客户端插件安装提示，禁止打印 Token。失败返回阶段、systemd 诊断位置和当前生效版本。升级失败时恢复安装前的入口、unit 和启停状态，恢复失败也明确列出。已结束会话不能恢复。
-5. `restart` 和 `stop` 调用对应用户 unit 命令并检查最终状态。restart 再做 status 检查。`uninstall` disable --now、删除本安装的 unit、入口及受管发布文件、daemon-reload。保留登记、凭据、Token、信任、日志和远端 Worker，列出保留位置。需清除主机凭据时在卸载前执行 host remove。
+   status 验证通过后删除 `releases/` 下当前版本以外、名称为 `主.次.修订` 的目录，非自动模式列出已删除的版本。只删除清单中的发布文件和随后变空的目录，暂存目录和其他名称不动。目录含未知文件或删除失败时保留该目录，在 stderr 报告路径和原因，安装结果仍为成功，下次安装重试。远端旧 Worker 由服务部署时清理，见 [0007 §4](0007-ssh.md)。
+5. `restart` 和 `stop` 调用对应用户 unit 命令并检查最终状态。restart 再做 status 检查。`uninstall` disable --now、删除本安装的 unit、入口及受管发布文件、daemon-reload。保留登记、凭据、Token、信任、日志和远端当前版本的 Worker，列出保留位置。需清除主机凭据时在卸载前执行 host remove。
 
 ### 插件自动安装与升级
 
@@ -54,7 +55,7 @@ CLI 发送管理令牌前，通过用户 systemd 取得服务 MainPID，将 `/pr
 | 已安装版本较旧，服务运行且有打开的会话 | 不升级，输出会话数和关闭会话后重开客户端的提示 |
 | 已安装版本较旧，服务未运行或没有打开的会话 | 升级，输出原版本和新版本 |
 
-版本按 `主.次.修订` 三段数字比较，无法识别时报错。输出会进入客户端会话上下文，所以只给结果和下一步。检查会话数和停止服务之间仍有短暂窗口，期间新打开的会话会随升级结束。每次升级保留旧的发布目录，卸载时一并删除。
+版本按 `主.次.修订` 三段数字比较，无法识别时报错。输出会进入客户端会话上下文，所以只给结果和下一步。检查会话数和停止服务之间仍有短暂窗口，期间新打开的会话会随升级结束。
 
 钩子脚本 `plugin/hooks/session-start.sh` 在非 Linux x64 或插件目录不含 `service/` 时直接退出，后者对应仓库内的开发市场。客户端未传递 XDG_RUNTIME_DIR 时使用 `/run/user/<uid>`。Claude Code 和 Codex 替换插件根目录的变量分别为 `${CLAUDE_PLUGIN_ROOT}` 和 `${PLUGIN_ROOT}`，两份钩子配置为 `hooks/claude.json` 和 `hooks/codex.json`，由各自清单的 `hooks` 字段声明。插件目录不使用默认的 `hooks/hooks.json`，避免被另一客户端加载。Codex 按插件内容指纹记录钩子信任，插件每次更新后需用户重新确认。
 

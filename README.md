@@ -34,6 +34,7 @@ codex plugin add com-forward@com-forward
 - 未安装时安装并启动当前用户的 `com-forward.service`，入口为 `~/.local/bin/com-forward`。
 - 已安装的版本低于插件版本时，若服务没有打开的串口会话就自动升级，否则跳过并提示，关闭会话后重新打开客户端即可升级。
 - 版本相同或更高时不做改动，也不输出内容。
+- 安装或升级成功后删除本机旧版本的发布目录。服务连接远端主机部署 Worker 时，删除主目录中同平台的旧版本 Worker。多台机器的 com-forward 共用同一个远端账号时，对方空闲的旧版本 Worker 也会被删除，对方下次打开时自动重新上传。
 - 卸载服务前请先卸载插件，否则下次会话会重新安装。
 
 Codex 首次运行插件钩子前需要用户确认。启动 Codex 后按提示在 `/hooks` 中信任 com-forward 的会话启动钩子，然后重新打开会话。插件每次更新后 Codex 都会要求重新确认。Claude Code 无需确认。

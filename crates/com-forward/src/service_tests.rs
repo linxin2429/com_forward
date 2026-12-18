@@ -200,6 +200,57 @@ async fn shared_http() {
 }
 
 #[tokio::test]
+async fn prune_remote_workers() {
+    timeout(Duration::from_secs(20), async {
+        let f = Fixture::new();
+        // 模拟 sftp 的远端主目录就是 Fixture 根目录
+        let root = f.dir.path();
+        // 参数重复到 64 个字符，Fixture 的当前摘要为 32 个字节 0x01
+        let old = |c: &str| format!("com-forward-worker-{}.exe", c.repeat(64 / c.len()));
+        let current = old("01");
+        let stale = [old("a"), old("b")];
+        let kept = [
+            format!("com-forward-worker-{}", "a".repeat(64)),
+            format!("{}.tmp-0123456789ab", old("c")),
+            old("A"),
+            "com-forward-worker-old.exe".to_string(),
+        ];
+        for name in stale.iter().chain(&kept) {
+            fs::write(root.join(name), "old").unwrap();
+        }
+        let close = |id: Value| f.api.dispatch("close", json!({"session_id":id}));
+        // 删除失败不影响打开，旧文件保留
+        f.fail("rm");
+        let opened = f.open("COM4").await.unwrap();
+        assert_eq!(f.events("rm"), 2);
+        assert!(stale.iter().all(|n| root.join(n).exists()));
+        close(opened["session_id"].clone()).await.unwrap();
+        // 同一代主连接已部署，不再列目录和删除；exec 失败后下次打开重新列出并重试
+        f.fail("exec");
+        assert_eq!(f.open("COM4").await.unwrap_err().details["stage"], "exec");
+        assert_eq!(f.events("ls"), 1);
+        f.fail("");
+        let opened = f.open("COM4").await.unwrap();
+        assert_eq!(f.events("ls"), 2);
+        assert_eq!(f.events("rm"), 4);
+        assert!(stale.iter().all(|n| !root.join(n).exists()));
+        assert!(kept.iter().all(|n| root.join(n).exists()));
+        assert!(root.join(&current).exists());
+        close(opened["session_id"].clone()).await.unwrap();
+        // 没有旧文件时不增加 sftp 调用
+        f.fail("exec");
+        f.open("COM4").await.unwrap_err();
+        f.fail("");
+        let opened = f.open("COM4").await.unwrap();
+        assert_eq!(f.events("ls"), 3);
+        assert_eq!(f.events("rm"), 4);
+        close(opened["session_id"].clone()).await.unwrap();
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
 async fn deployment_and_failures() {
     timeout(Duration::from_secs(20), async {
         let f = Fixture::new();
