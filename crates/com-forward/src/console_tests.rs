@@ -543,3 +543,42 @@ async fn console_e2e_server() {
     fs::write(root.join("final.json"), s.snapshot().to_string()).unwrap();
     f.api.0.shutdown().await.unwrap()
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn respond_under_takeover() {
+    timeout(Duration::from_secs(30), async {
+        let f = Fixture::new();
+        let path = serve(&f);
+        let id = f.open("COM4").await.unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (mut a, _) = Client::attach(&path, &id).await;
+        a.control("takeover").await;
+        a.find(cons::NOTICE, Some("control"), |v| !v["takeover"].is_null())
+            .await;
+        // 只等待的 expect 不写入，接管期间可以开始；规则命中时应答被仲裁拒绝，不发送
+        let api = f.api.clone();
+        let sid = id.clone();
+        let call = tokio::spawn(async move {
+            api.dispatch(
+                "expect",
+                json!({"session_id":sid,"until":["DONE"],"respond":[{"when":"Hit any key","send":" "}],"timeout_ms":5000}),
+            )
+            .await
+        });
+        sleep(300).await;
+        // 普通 Worker 把写入回显为 Rx：接管者的输入产生命中的行
+        a.input(b"Hit any key\r\n").await;
+        let e = call.await.unwrap().unwrap_err();
+        assert_eq!(
+            (e.code, e.details["cause"].clone(), e.details["step"].clone()),
+            ("CONSOLE_CONTROL", json!("takeover"), json!("respond")),
+            "{e}"
+        );
+        assert_eq!(f.events("write"), 1, "只有控制台的输入");
+        f.api.0.shutdown().await.unwrap()
+    })
+    .await
+    .unwrap()
+}

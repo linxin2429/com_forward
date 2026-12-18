@@ -14,6 +14,7 @@ fn rules(prompt: Prompt) -> Rules {
         continuation: Some(Rule::profile("^> $", "continuation").unwrap()),
         states: vec![],
         settle: Duration::from_millis(100),
+        respond: vec![],
     }
 }
 fn ash() -> Rules {
@@ -408,4 +409,69 @@ fn line_positions_and_timestamps() {
     assert_eq!(step.times_from(5), None);
     step.feed(&r, b"plain\r\n", Instant::now());
     assert_eq!(output(&step), "plain");
+}
+
+/// 模拟扫描方：送入数据，命中应答时取走并扣减次数，返回各次应答的规则序号。
+fn feed_all(r: &mut Rules, step: &mut Step, mut data: &[u8], now: Instant) -> Vec<usize> {
+    let mut sent = vec![];
+    loop {
+        let used = step.feed(r, data, now);
+        data = &data[used..];
+        for i in std::mem::take(&mut step.fire) {
+            r.respond[i].left -= 1;
+            sent.push(i);
+        }
+        if data.is_empty() || step.end.is_some() {
+            return sent;
+        }
+    }
+}
+#[test]
+fn respond_rules() {
+    let reply = |s: &str, left| Reply {
+        rule: Rule::user(s, "respond[0].when").unwrap(),
+        data: b" ".to_vec(),
+        left,
+    };
+    let mut r = Rules {
+        until: vec![Rule::user("=> ", "until").unwrap()],
+        respond: vec![reply("Hit any key", 1)],
+        ..rules(Prompt::Never)
+    };
+    // 倒数尾行稳定后触发一次；同一行刷新和结束成完整行都不再触发
+    let t0 = Instant::now();
+    let mut step = Step::new(&r, None, None, 4096, t0);
+    assert!(feed_all(&mut r, &mut step, b"Hit any key to stop autoboot:  3", t0).is_empty());
+    step.poll(&r, t0 + ms(50));
+    assert!(step.fire.is_empty(), "未过稳定期不触发");
+    step.poll(&r, t0 + ms(100));
+    assert_eq!(std::mem::take(&mut step.fire), [0]);
+    r.respond[0].left = 5;
+    feed_all(&mut r, &mut step, b"\x08\x08\x08 2", t0 + ms(200));
+    step.poll(&r, t0 + ms(400));
+    assert!(step.fire.is_empty(), "同一行刷新不再触发");
+    assert!(feed_all(&mut r, &mut step, b"\r\n", t0 + ms(500)).is_empty());
+    feed_all(&mut r, &mut step, b"=> ", t0 + ms(600));
+    step.poll(&r, t0 + ms(700));
+    assert_eq!(step.end, Some(End::Until));
+
+    // 起点之前的行不触发；之后的行触发
+    r.respond = vec![reply("Hit any key", 2)];
+    let mut step = Step::new(&r, None, None, 4096, t0);
+    step.since(13);
+    assert!(feed_all(&mut r, &mut step, b"Hit any key\r\n", t0).is_empty());
+    assert_eq!(feed_all(&mut r, &mut step, b"Hit any key\r\n", t0), [0]);
+
+    // times=2 时出现三次只触发两次
+    r.respond = vec![reply("Hit", 2)];
+    let mut step = Step::new(&r, None, None, 4096, t0);
+    let sent = feed_all(&mut r, &mut step, b"Hit 1\r\nHit 2\r\nHit 3\r\n", t0);
+    assert_eq!(sent, [0, 0]);
+    assert_eq!(output(&step), "Hit 1\nHit 2\nHit 3");
+
+    // 同一行同时命中 until 时以 until 结束，不应答
+    r.respond = vec![reply("Hit", 1)];
+    let mut step = Step::new(&r, None, None, 4096, t0);
+    assert!(feed_all(&mut r, &mut step, b"Hit => \r\n", t0).is_empty());
+    assert_eq!(step.end, Some(End::Until));
 }

@@ -202,6 +202,12 @@ fn fields(root: &Value, s: &Value, prefix: &[String], out: &mut Vec<Field>) {
         } else {
             scalar(&set)
         };
+        // 对象数组：每个值是一个 JSON 对象，可重复给出
+        let help = if kind == Kind::List(Box::new(Kind::Json)) {
+            format!("{help}。每个值为一个 JSON 对象，可重复")
+        } else {
+            help
+        };
         out.push(Field {
             id,
             path,
@@ -613,6 +619,7 @@ mod tests {
             ("continue", Kind::Text),
             ("observe", Kind::Bool),
             ("from", Kind::TextOrNumber),
+            ("respond", Kind::List(Box::new(Kind::Json))),
         ] {
             assert!(
                 kinds.contains(&(id.to_owned(), kind.clone())),
@@ -680,6 +687,20 @@ mod tests {
                 "expect",
                 vec!["--session-id", &id, "--observe", "--from", "4096"],
                 json!({"session_id":id,"observe":true,"from":4096}),
+            ),
+            (
+                "expect",
+                vec![
+                    "--session-id",
+                    &id,
+                    "--command",
+                    "reboot",
+                    "--respond",
+                    r#"{"when":"Hit any key","send":" "}"#,
+                    "--respond",
+                    r#"{"when":"Enter","send":"","line_ending":"cr"}"#,
+                ],
+                json!({"session_id":id,"command":"reboot","respond":[{"when":"Hit any key","send":" "},{"when":"Enter","send":"","line_ending":"cr"}]}),
             ),
             (
                 "write",

@@ -1788,3 +1788,146 @@ async fn device_inventory() {
     })
     .await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn respond_on_match() {
+    within(async {
+        let f = Fixture::new();
+        f.profile(ash());
+        let close = |id: String| {
+            let api = f.api.clone();
+            async move {
+                api.dispatch("close", json!({"session_id":id}))
+                    .await
+                    .unwrap();
+            }
+        };
+        let id = f.shell("", Some("ash"), "text").await;
+        let s = f.api.0.get(&id).unwrap();
+        let hit = json!([{"when":"Hit any key to stop autoboot","send":" "}]);
+        // 参数错误时不发送任何字节
+        for (args, field) in [
+            (json!({"respond":[{"when":"Password:","send":" "}],"until":["x"]}), "respond[0].when"),
+            (json!({"respond":[{"when":"re:(?i)pass","send":" "}],"until":["x"]}), "respond[0].when"),
+            (json!({"respond":[{"when":"ok","send":"y"},{"when":"User login:","send":"y"}],"until":["x"]}), "respond[1].when"),
+            (json!({"respond":[],"until":["x"]}), "respond"),
+            (json!({"respond":[{"when":"a","send":""}],"until":["x"]}), "respond[0].send"),
+            (json!({"respond":[{"when":"a","send":"zz","encoding":"hex"}],"until":["x"]}), "respond[0].send"),
+            (json!({"respond":[{"when":"a","send":"y","times":17}],"until":["x"]}), "respond[0].times"),
+            (json!({"respond":[{"when":"a","send":"y"}],"until":["x"],"observe":true}), "respond"),
+            (json!({"respond":[{"when":"a","send":"y"}],"continue":format!("x_{}", "0".repeat(32))}), "respond"),
+            (json!({"respond":[{"when":"a","send":"y"},{"when":"b","send":"y"}],"until":vec!["x"; 31]}), "respond"),
+        ] {
+            let e = f.expect(&id, args.clone()).await.unwrap_err();
+            assert_eq!((e.code, e.details["field"].clone()), ("INVALID_ARGUMENT", json!(field)), "{args}");
+        }
+        assert_eq!(f.events("write"), 0);
+        // 倒数每秒刷新一次尾行：倒数结束前只发送一次，最后以 until 结束
+        let v = f
+            .expect(&id, json!({"command":"uboot 3","respond":hit,"until":["=> "],"timeout_ms":8000}))
+            .await
+            .unwrap();
+        assert_eq!((v["ok"].clone(), v["ended_by"].clone()), (json!(true), json!("until")), "{v}");
+        let responses = v["responses"].as_array().unwrap();
+        assert_eq!(responses.len(), 1, "{v}");
+        assert_eq!(
+            (responses[0]["when"].clone(), responses[0]["bytes"].clone()),
+            (json!("Hit any key to stop autoboot"), json!(1))
+        );
+        assert!(responses[0]["at_ms"].as_u64().unwrap() < 1000, "{v}");
+        assert!(v["output"].as_str().unwrap().contains("Hit any key"), "{v}");
+        assert_eq!((f.events("write"), f.last_write()), (2, b" ".to_vec()));
+        // 日志记一条应答的 Tx 与 op=respond 的 mark
+        let log = s.path.clone().unwrap();
+        close(id).await;
+        let lines: Vec<Value> = fs::read_to_string(log)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert!(lines.iter().any(|l| l["dir"] == "tx" && l["data"] == " "), "{lines:?}");
+        let marks: Vec<_> = lines.iter().filter(|l| l["dir"] == "mark" && l["op"] == "respond").collect();
+        assert_eq!(marks.len(), 1, "{lines:?}");
+        assert_eq!(
+            (marks[0]["when"].clone(), marks[0]["bytes"].clone(), marks[0]["call"].clone()),
+            (json!("Hit any key to stop autoboot"), json!(1), v["call_id"].clone())
+        );
+
+        // 调用起点之前已在接收环中的文本不触发
+        let id = f.shell("", Some("ash"), "off").await;
+        f.api
+            .dispatch("write", json!({"session_id":id,"data":"echo Hit any key to stop autoboot","line_ending":"cr"}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let writes = f.events("write");
+        let v = f
+            .expect(&id, json!({"respond":hit,"until":["never"],"timeout_ms":500}))
+            .await
+            .unwrap();
+        assert_eq!(v["ended_by"], "timeout", "{v}");
+        assert!(v.get("responses").is_none() && v["output"].as_str().unwrap().contains("Hit any key"), "{v}");
+        assert_eq!(f.events("write"), writes);
+        // 只等待时调用开始之后到达的行触发
+        let delayed = |ms: u64| json!({"session_id":id,"data":format!("slow {ms} Hit any key to stop autoboot"),"line_ending":"cr"});
+        f.api.dispatch("write", delayed(300)).await.unwrap();
+        let v = f
+            .expect(&id, json!({"respond":hit,"until":["never"],"timeout_ms":1000}))
+            .await
+            .unwrap();
+        assert_eq!(v["responses"].as_array().unwrap().len(), 1, "{v}");
+        // 超时时尚未出现，续等期间出现时按保存的规则触发
+        f.api.dispatch("write", delayed(1000)).await.unwrap();
+        let v = f
+            .expect(&id, json!({"respond":hit,"until":["never"],"timeout_ms":300}))
+            .await
+            .unwrap();
+        assert!(v.get("responses").is_none(), "{v}");
+        let v = f
+            .expect(&id, json!({"continue":v["call_id"],"timeout_ms":1500}))
+            .await
+            .unwrap();
+        assert_eq!(v["responses"].as_array().unwrap().len(), 1, "{v}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // times=2 时出现三次只发送两次；超时后续等，已用完次数的规则不再触发，未用完的继续生效
+        let writes = f.events("write");
+        let v = f
+            .expect(&id, json!({"command":"tick 3 100","respond":[{"when":"re:^t[0-9]$","send":" ","times":2}]}))
+            .await
+            .unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        assert_eq!(v["responses"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(f.events("write"), writes + 3);
+        let writes = f.events("write");
+        let v = f
+            .expect(&id, json!({"command":"tick 4 400","timeout_ms":600,"respond":[{"when":"re:^t[0-9]$","send":" ","times":2},{"when":"t3","send":" "}]}))
+            .await
+            .unwrap();
+        assert_eq!(v["ended_by"], "timeout", "{v}");
+        let whens: Vec<_> = v["responses"].as_array().unwrap().iter().map(|r| r["when"].clone()).collect();
+        assert_eq!(whens, [json!("re:^t[0-9]$"), json!("re:^t[0-9]$")], "{v}");
+        let v = f
+            .expect(&id, json!({"continue":v["call_id"],"timeout_ms":3000}))
+            .await
+            .unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        let whens: Vec<_> = v["responses"].as_array().unwrap().iter().map(|r| r["when"].clone()).collect();
+        assert_eq!(whens, [json!("t3")], "{v}");
+        assert_eq!(f.events("write"), writes + 4);
+        close(id).await;
+
+        // 应答写入的确认丢失：WRITE_UNCERTAIN，步骤为 respond，续等状态被清除
+        let id = f.shell("", Some("ash"), "off").await;
+        let s = f.api.0.get(&id).unwrap();
+        let e = f
+            .expect(&id, json!({"command":"uboot 3 mute","respond":hit,"until":["=> "],"timeout_ms":8000}))
+            .await
+            .unwrap_err();
+        assert_eq!((e.code, e.details["step"].clone()), ("WRITE_UNCERTAIN", json!("respond")), "{e}");
+        assert!(e.details["call_id"].as_str().unwrap().starts_with("x_"));
+        assert!(s.core.lock().unwrap().waiting.is_none());
+        f.api.0.shutdown().await.unwrap();
+    })
+    .await
+}

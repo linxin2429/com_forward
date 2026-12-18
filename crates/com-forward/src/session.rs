@@ -124,13 +124,24 @@ impl Owner {
         }
     }
 }
-#[derive(Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Default, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
-enum Ending {
+pub enum Ending {
+    #[default]
     None,
     Cr,
     Lf,
     Crlf,
+}
+impl Ending {
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::None => b"",
+            Self::Cr => b"\r",
+            Self::Lf => b"\n",
+            Self::Crlf => b"\r\n",
+        }
+    }
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -147,12 +158,7 @@ impl Write {
         let encoding = self.encoding.unwrap_or_default();
         let mut data = encoding.decode(&self.data, "data")?;
         let query = self.wait.map(|w| w.query(Some(encoding))).transpose()?;
-        data.extend_from_slice(match self.line_ending.unwrap_or(Ending::None) {
-            Ending::None => b"",
-            Ending::Cr => b"\r",
-            Ending::Lf => b"\n",
-            Ending::Crlf => b"\r\n",
-        });
+        data.extend_from_slice(self.line_ending.unwrap_or_default().bytes());
         if data.is_empty() {
             return Err(Error::field("data"));
         }

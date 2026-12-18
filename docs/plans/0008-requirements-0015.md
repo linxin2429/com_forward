@@ -47,7 +47,8 @@
 
 - expect 参数 `respond:[{when, send, encoding?, line_ending?, times?}]`，1～4 条，when 计入单次调用 32 条规则上限。触发次数在整个调用（含命令列表各步与 continue）内累计。
 - 只有含本次调用开始之后收到的字节的行和尾行可以触发；尾行须经 settle 稳定期。命中后由调用内的扫描循环立即经共享写入路径发送，发送在两次写入之间进行，不与命令或就绪检查的写入同时在途。
-- when 命中内置或 profile 的 login、password 状态模式，或文本含 password、passwd、login、username 等口令提示词时，返回 INVALID_ARGUMENT（field=`respond[i].when`），不发送任何字节。这是启发式检查，正则写法可能绕过。
+- when 含 password、passwd、passphrase、login、username、密码、口令等提示词时拒绝。正则另查能否命中典型提示（`Password:`、`login:` 等）；子串另查是否为典型提示中 3 个字符以上的片段、字面文本是否命中内置或 profile 的 login、password 状态模式。命中返回 INVALID_ARGUMENT（field=`respond[i].when`），不发送任何字节。这是启发式检查，正则写法可能绕过。最初对子串也按“规则能否命中典型提示”检查，会误拒 `a`、`Enter` 这类短子串，改为片段检查。
+- 每行只在首次命中时应答（尾行触发后，该行结束成完整行不再触发）；同一行同时命中 until 时以 until 结束。就绪检查和 interrupt 期间不应答。
 - 结果 `responses:[{when, at_ms, bytes}]`；日志记 Tx 与 `op:"respond"` 的 mark。写入未确认时 WRITE_UNCERTAIN 的 details.step 为 `respond`。
 
 ## 阶段与验收
@@ -56,7 +57,7 @@
 - [x] REQ-10：purpose、attach、opened_by（请求 `_meta` 的 clientInfo，CLI 工具命令在 `_meta` 中携带），PORT_BUSY、SESSION_BUSY、status 的 last_operation 与用途，控制台横幅，0003/0014 与 skill。`purpose_and_attach`（PORT_BUSY 详情、attach 两条记录、4 条上限、非法用途、SESSION_BUSY、CLI 记为 cli、不传时省略）与 `owner_banner` 通过。Claude Code、Codex 是否在 tools/call 的 `_meta` 中携带 clientInfo 未实测，不携带时没有 opened_by。
 - [x] REQ-06：observe、from、续等状态上限与回收、observers、next 与后台循环，CLI 文本或数字参数，0003/0013 §4.6 与 skill。schema 新增约 370 字节。`observe_without_session`（A 旁观时 B 的 expect、read 与 continue 不受影响且共享读位置只受 B 影响、observers、不发送、续等与误用 continue 的提示、from unread/游标、参数互斥、覆盖量一致的 lost_bytes、第 9 份 RESOURCE_LIMIT、取消时状态放回）、`exec::observed_reclaim` 与 CLI 参数转换测试通过。旁观期间会话不因空闲到期只经代码审阅，未做 1 分钟以上的计时测试。
 - [x] REQ-03：协议 v2 与测试向量、Worker 元数据、devices.json、CLI device、open/list/status，兼容绑定，0003/0005/0006/0008/0013 与 skill。`ports_v2_vector`、`hello_version_is_exact`、共享向量（服务与 Worker 两端）、`usb_metadata`、`serial_links`、`device::matching_and_warnings`、`cli::device_args` 与 `device_inventory`（两块同 VID/PID 按序列号解析、换插口后仍正确、默认参数与显式参数优先、attach、list 元数据与设备标注、多设备匹配冲突、设备 profile 优先于绑定、host/port 打开归属设备、NOT_FOUND 候选且不打开、AMBIGUOUS、互斥参数、主机改登记后 stale 且不连接、edit 恢复、import-bindings、删除被设备使用的 profile）通过；`make package` 通过。Windows Worker 只经交叉编译与 clippy。
-- [ ] REQ-01：respond 规则、口令拦截、调用内发送、结果与日志、continue 恢复次数，模拟倒数验收。
+- [x] REQ-01：respond 规则、口令拦截、调用内发送、结果与日志、continue 恢复次数，模拟倒数验收，CLI 对象数组参数帮助，0003/0013 §4.7 与 skill。schema 新增 738 字节。`expect::respond_rules`（尾行稳定后触发、同一行不重复、起点前不触发、times、until 优先）、`respond_on_match`（模拟 U-Boot 3 秒倒数只发送一次且 at_ms<1000 并以 until 结束、日志 Tx 与 mark、起点前的文本不触发、只等待与续等触发、times=2 三次出现只发两次、超时后 continue 用完的规则不再触发、口令与各参数错误不发送、应答确认丢失为 WRITE_UNCERTAIN 且 step=respond 并清除续等）、`respond_under_takeover`（控制台接管时 CONSOLE_CONTROL、step=respond、不发送）与 CLI 参数转换测试通过。
 - [ ] 实机：REQ-03 的 Windows 元数据与换口解析、REQ-01 的 U-Boot 倒数，需授权的主机与设备。
 
 ## 风险

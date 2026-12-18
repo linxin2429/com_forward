@@ -234,6 +234,15 @@ pub struct Rules {
     /// 非就绪状态名与模式，按顺序匹配
     pub states: Vec<(String, Rule)>,
     pub settle: Duration,
+    /// 命中即应答的规则，剩余次数随续等状态保存
+    pub respond: Vec<Reply>,
+}
+/// 一条应答规则：命中 rule 时发送 data，最多再触发 left 次。
+#[derive(Clone, Debug)]
+pub struct Reply {
+    pub rule: Rule,
+    pub data: Vec<u8>,
+    pub left: u8,
 }
 impl Rules {
     fn noise(&self, line: &str) -> bool {
@@ -440,8 +449,8 @@ enum Echo {
     Pending {
         target: String,
         acc: String,
-        /// 暂存的行与其时间前缀
-        lines: Vec<(String, String)>,
+        /// 暂存的行、时间前缀与行首游标
+        lines: Vec<(String, String, u64)>,
         count: usize,
     },
     Done,
@@ -504,8 +513,31 @@ pub struct Step {
     clock: Option<Clock>,
     /// 本轮扫描区间的接收时间索引，只在启用时间戳时由扫描方提供
     times: Vec<Stamp>,
+    /// 只有含此游标及之后字节的行和尾行可以触发应答
+    since: u64,
+    /// 上一次触发应答的行的行首游标，同一行（尾行结束后成为完整行）不再触发
+    fired: Option<u64>,
+    /// 待发送的应答规则序号，由扫描方取走并发送
+    pub fire: Vec<usize>,
 }
 impl Step {
+    /// 设置应答的起点：调用开始前已在接收环中的行不触发。
+    pub fn since(&mut self, pos: u64) {
+        self.since = pos
+    }
+    /// 一行或已稳定的尾行命中应答规则时记入 fire，每行只触发一次。
+    fn respond(&mut self, rules: &Rules, line: &str, start: u64) {
+        if self.lines.pos <= self.since || self.fired == Some(start) {
+            return;
+        }
+        for (i, r) in rules.respond.iter().enumerate() {
+            let queued = self.fire.iter().filter(|j| **j == i).count();
+            if usize::from(r.left) > queued && r.rule.is_match(line) {
+                self.fire.push(i);
+                self.fired = Some(start);
+            }
+        }
+    }
     /// 启用按行时间戳，zero 为 Worker 时钟的零点，None 时取第一行的时间。
     pub fn clock(&mut self, zero: Option<i64>) {
         self.clock = Some(Clock { zero, unknown: 0 })
@@ -573,6 +605,9 @@ impl Step {
             lost: 0,
             clock: None,
             times: vec![],
+            since: 0,
+            fired: None,
+            fire: vec![],
         }
     }
     pub fn mode(&self, rules: &Rules) -> Mode {
@@ -606,10 +641,15 @@ impl Step {
         }
         for (i, &b) in data.iter().enumerate() {
             if let Some(line) = self.lines.push(b) {
-                let prefix = self.prefix(Some(self.lines.done));
-                self.line(rules, line, prefix, now);
-                if self.end.is_some() {
+                let start = self.lines.done;
+                let prefix = self.prefix(Some(start));
+                self.line(rules, line, prefix, start, now);
+                // 结束或需要应答时停下，余下字节在应答发送后继续扫描
+                if self.end.is_some() || !self.fire.is_empty() {
                     self.tail = self.lines.tail();
+                    if self.end.is_none() {
+                        self.tail_since = now
+                    }
                     return i + 1;
                 }
             }
@@ -620,7 +660,7 @@ impl Step {
         }
         data.len()
     }
-    fn line(&mut self, rules: &Rules, line: String, prefix: String, now: Instant) {
+    fn line(&mut self, rules: &Rules, line: String, prefix: String, start: u64, now: Instant) {
         if let Echo::Pending {
             target,
             acc,
@@ -633,7 +673,7 @@ impl Step {
                 return;
             }
             let part = squeeze(&line);
-            lines.push((line, prefix));
+            lines.push((line, prefix, start));
             if part.is_empty() {
                 return;
             }
@@ -649,12 +689,12 @@ impl Step {
             self.unmatched(rules, now);
             return;
         }
-        self.output(rules, line, &prefix, now)
+        self.output(rules, line, &prefix, start, now)
     }
     fn unmatched(&mut self, rules: &Rules, now: Instant) {
         if let Echo::Pending { lines, .. } = std::mem::replace(&mut self.echo, Echo::Unmatched) {
-            for (line, prefix) in lines {
-                self.output(rules, line, &prefix, now);
+            for (line, prefix, start) in lines {
+                self.output(rules, line, &prefix, start, now);
                 if self.end.is_some() {
                     return;
                 }
@@ -671,7 +711,7 @@ impl Step {
             self.reject_hit = Some((r.raw.clone(), clip(line, 256)))
         }
     }
-    fn output(&mut self, rules: &Rules, line: String, prefix: &str, now: Instant) {
+    fn output(&mut self, rules: &Rules, line: String, prefix: &str, start: u64, now: Instant) {
         if rules.noise(&line) {
             self.noise += 1;
             return;
@@ -703,8 +743,11 @@ impl Step {
         }
         self.check(rules, &line);
         self.out.push(&line, prefix);
+        // 同一行同时命中 until 时以 until 结束，不再应答
         if rules.until.iter().any(|r| r.is_match(&line)) {
             self.end = Some(End::Until)
+        } else {
+            self.respond(rules, &line, start)
         }
     }
     /// 回显尚未结束且尾行仍是回显前缀时，不按尾行判定。
@@ -748,6 +791,12 @@ impl Step {
             self.out.push(&tail, &prefix);
             self.end = Some(End::Until);
             return None;
+        }
+        if let Some(start) = self.lines.tail_start() {
+            self.respond(rules, &tail, start);
+            if !self.fire.is_empty() {
+                return None;
+            }
         }
         if rules
             .continuation

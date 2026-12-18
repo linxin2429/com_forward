@@ -1,9 +1,10 @@
 use crate::{
     Error, Result,
-    expect::{self, Alert, End, MAX_RULES, Prompt, Rule, Rules, Step, builtin_states, clip},
+    expect::{self, Alert, End, MAX_RULES, Prompt, Reply, Rule, Rules, Step, builtin_states, clip},
     profile::{self, Compiled},
     random,
-    session::{Session, too_large},
+    rx::Encoding,
+    session::{Ending, Session, too_large},
 };
 use com_forward_protocol::CALL_BUDGET_MS;
 use schemars::JsonSchema;
@@ -67,6 +68,88 @@ pub struct Expect {
     pub observe: Option<bool>,
     /// 旁观起点，默认 now
     pub from: Option<Origin>,
+    /// 本次调用中输出命中 when 即发送 send（如打断自动启动），不能用于口令
+    #[schemars(length(min = 1, max = 4))]
+    pub respond: Option<Vec<Respond>>,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Respond {
+    pub when: String,
+    /// 1～256 字节
+    pub send: String,
+    pub encoding: Option<Encoding>,
+    pub line_ending: Option<Ending>,
+    /// 默认 1
+    #[schemars(range(min = 1, max = 16))]
+    pub times: Option<u8>,
+}
+/// 口令提示词与典型登录、口令提示：when 含这些词或能命中这些提示时拒绝（启发式）。
+const CREDENTIAL_WORDS: [&str; 7] = [
+    "password",
+    "passwd",
+    "passphrase",
+    "login",
+    "username",
+    "密码",
+    "口令",
+];
+const CREDENTIAL_PROMPTS: [&str; 6] = [
+    "Password:",
+    "password: ",
+    "login:",
+    "Login: ",
+    "Username:",
+    "Passphrase:",
+];
+impl Respond {
+    fn compile(&self, i: usize, states: &[(String, Rule)]) -> Result<Reply> {
+        let field = |name: &str| format!("respond[{i}].{name}");
+        let rule = Rule::user(&self.when, &field("when"))?;
+        let lower = self.when.to_lowercase();
+        let credential = CREDENTIAL_WORDS.iter().any(|w| lower.contains(w))
+            || match self.when.strip_prefix("re:") {
+                // 正则无法分析写法，只能检查是否命中典型的登录、口令提示
+                Some(_) => CREDENTIAL_PROMPTS.iter().any(|p| rule.is_match(p)),
+                // 子串：3 个字符以上的片段出现在典型提示中，或字面文本命中内置与 profile 的登录、口令状态模式
+                None => {
+                    let part = lower.trim();
+                    let builtin = builtin_states().0;
+                    (part.chars().count() >= 3
+                        && CREDENTIAL_PROMPTS
+                            .iter()
+                            .any(|p| p.to_lowercase().contains(part)))
+                        || states
+                            .iter()
+                            .chain(&builtin)
+                            .filter(|(name, _)| matches!(name.as_str(), "login" | "password"))
+                            .any(|(_, r)| r.is_match(&self.when))
+                }
+            };
+        if credential {
+            return Err(invalid(
+                &field("when"),
+                "respond 不能用于登录或口令提示：when 含口令提示词或会命中登录、口令提示，请由人处理登录",
+            ));
+        }
+        let mut data = self
+            .encoding
+            .unwrap_or_default()
+            .decode(&self.send, &field("send"))?;
+        if !(1..=256).contains(&data.len()) {
+            return Err(invalid(&field("send"), "send 须为 1～256 字节"));
+        }
+        data.extend(self.line_ending.unwrap_or_default().bytes());
+        let times = self.times.unwrap_or(1);
+        if !(1..=16).contains(&times) {
+            return Err(Error::field(field("times")));
+        }
+        Ok(Reply {
+            rule,
+            data,
+            left: times,
+        })
+    }
 }
 #[derive(Clone, Copy, Deserialize, JsonSchema)]
 #[serde(untagged)]
@@ -150,6 +233,7 @@ impl Plan {
                 continuation,
                 states,
                 settle: profile.map_or(DEFAULT_SETTLE, |p| p.settle),
+                respond: vec![],
             },
             commands: vec![],
             multi: false,
@@ -280,14 +364,15 @@ impl Session {
             }
             step.seek(*pos, times);
             *pos += step.feed(rules, &data, now) as u64;
-            if step.end.is_some() {
+            // 命中应答规则时交还调用方发送，发送后再从 pos 继续
+            if step.end.is_some() || !step.fire.is_empty() {
                 return;
             }
             if data.len() == SCAN_CHUNK {
                 continue;
             }
             let wake = step.poll(rules, now);
-            if step.end.is_some() {
+            if step.end.is_some() || !step.fire.is_empty() {
                 return;
             }
             if closed {
@@ -331,6 +416,12 @@ pub struct Run<'a> {
     pub completed: Vec<Value>,
     /// 最近一次写入确认的 Worker 时间戳，作为该步时间前缀的零点
     last_ts: i64,
+    /// 调用开始的时刻，应答的 at_ms 相对于它
+    pub started: Instant,
+    /// 调用开始时的接收尾，只等待时此前的数据不触发应答
+    since: u64,
+    /// 本次调用发送的应答
+    responses: Vec<Value>,
 }
 impl<'a> Run<'a> {
     pub fn new(
@@ -351,7 +442,10 @@ impl<'a> Run<'a> {
         deadline: Instant,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
-        let entry = s.core.lock().unwrap().ring.position;
+        let (entry, since) = {
+            let c = s.core.lock().unwrap();
+            (c.ring.position, c.ring.end)
+        };
         Self {
             s,
             op,
@@ -367,6 +461,34 @@ impl<'a> Run<'a> {
             learned: None,
             completed: vec![],
             last_ts: 0,
+            started: Instant::now(),
+            since,
+            responses: vec![],
+        }
+    }
+    /// 扫描到该步结束；应答规则命中时在两次扫描之间经共享写入路径发送，确认后继续扫描。
+    /// 调用方此时没有其他写入在途，应答不会插入命令或就绪检查的写入中。
+    async fn watch(&mut self, plan: &mut Plan, step: &mut Step, deadline: Instant) -> Result<()> {
+        loop {
+            self.s
+                .scan(step, &plan.rules, &mut self.pos, deadline)
+                .await;
+            let fire = std::mem::take(&mut step.fire);
+            if fire.is_empty() || step.end.is_some() {
+                return Ok(());
+            }
+            for i in fire {
+                let reply = &mut plan.rules.respond[i];
+                reply.left -= 1;
+                let (when, data) = (reply.rule.raw.clone(), reply.data.clone());
+                let at_ms = self.started.elapsed().as_millis() as u64;
+                too_large(&self.s.settings, data.len(), self.deadline)?;
+                let bytes = data.len();
+                self.write(data, json!("respond"), false).await?;
+                self.mark("respond", json!({"op":"respond","when":when,"bytes":bytes}));
+                self.responses
+                    .push(json!({"when":when,"at_ms":at_ms,"bytes":bytes}));
+            }
         }
     }
     /// 经共享写入路径发送；写入未确认或被控制台仲裁拒绝时补充 call_id、步骤与已完成步骤。
@@ -441,6 +563,7 @@ impl<'a> Run<'a> {
         rules.expect.clear();
         rules.reject.clear();
         rules.alerts.clear();
+        rules.respond.clear();
         let mut step = Step::new(&rules, None, None, 4096, Instant::now());
         self.pos = start;
         let deadline = self.deadline.min(Instant::now() + plan.ready_timeout);
@@ -493,9 +616,7 @@ impl<'a> Run<'a> {
         if plan.timestamps {
             step.clock(Some(self.last_ts))
         }
-        self.s
-            .scan(&mut step, &plan.rules, &mut self.pos, deadline)
-            .await;
+        self.watch(plan, &mut step, deadline).await?;
         self.learn(plan, step.learned.take());
         Ok((step, exit_skipped))
     }
@@ -653,6 +774,7 @@ impl Session {
             ("interrupt", a.interrupt.is_some()),
             ("prompt", a.prompt.is_some()),
             ("exit_code", a.exit_code.is_some()),
+            ("respond", a.respond.is_some()),
         ];
         if let Some((name, _)) = exclusive.iter().find(|(_, set)| *set) {
             return Err(invalid(name, "observe 只旁观等待，不接受该参数"));
@@ -806,6 +928,7 @@ impl Session {
             ("exit_code", a.exit_code.is_some()),
             ("max_output_bytes", a.max_output_bytes.is_some()),
             ("timestamps", a.timestamps.is_some()),
+            ("respond", a.respond.is_some()),
         ];
         let modes = usize::from(a.command.is_some())
             + usize::from(a.resume.is_some())
@@ -881,6 +1004,26 @@ impl Session {
         plan.multi = multi;
         plan.max_output = max_output;
         plan.timestamps = a.timestamps == Some(true);
+        if let Some(list) = &a.respond {
+            if !(1..=4).contains(&list.len()) {
+                return Err(invalid("respond", "respond 须为 1～4 条规则"));
+            }
+            // when 计入单次调用的规则上限
+            let count = usize::from(a.prompt.is_some())
+                + [&a.until, &a.expect, &a.reject]
+                    .iter()
+                    .map(|l| l.as_ref().map_or(0, Vec::len))
+                    .sum::<usize>()
+                + list.len();
+            if count > MAX_RULES {
+                return Err(Error::field("respond"));
+            }
+            plan.rules.respond = list
+                .iter()
+                .enumerate()
+                .map(|(i, r)| r.compile(i, &plan.rules.states))
+                .collect::<Result<_>>()?;
+        }
         if let Some(on) = a.exit_code {
             plan.exit_code = on
         }
@@ -900,6 +1043,7 @@ impl Session {
         }
         let deadline = start + Duration::from_millis(timeout);
         let mut run = Run::new(self, "expect", deadline, permit);
+        run.started = start;
         let zero = self.core.lock().unwrap().ring.worker_now();
         // continue、interrupt 须与当前续等状态一致，否则不发送任何字节
         let waiting = {
@@ -942,6 +1086,8 @@ impl Session {
                 plan.timestamps = original.timestamps;
                 let mut plan = original;
                 plan.rules.until.clear();
+                // 中断是为了回到提示符，不再应答
+                plan.rules.respond.clear();
                 run.write(plan.interrupt.clone(), json!("interrupt"), false)
                     .await
                     .map(|start| {
@@ -986,8 +1132,8 @@ impl Session {
                 run.pos = w.pos;
                 run.cursor = Some(w.cursor);
                 run.sent = true;
-                self.scan(&mut step, &plan.rules, &mut run.pos, deadline)
-                    .await;
+                // 应答规则与剩余次数随续等状态中的 plan 恢复
+                run.watch(&mut plan, &mut step, deadline).await?;
                 run.learn(&mut plan, step.learned.take());
                 let (end, ok) = (step.end, step.ok(&plan.rules));
                 run.completed.push(json!(ok));
@@ -1028,9 +1174,10 @@ impl Session {
                     // 只等待时以调用开始的时刻为零点，按最近一帧的时钟差换算到 Worker 时钟
                     step.clock(zero)
                 }
+                // 调用开始前已在接收环中的数据不触发应答
+                step.since(run.since);
                 run.cursor = Some(run.pos);
-                self.scan(&mut step, &plan.rules, &mut run.pos, deadline)
-                    .await;
+                run.watch(&mut plan, &mut step, deadline).await?;
                 run.learn(&mut plan, step.learned.take());
                 if step.end == Some(End::Timeout) {
                     save = Some(Waiting {
@@ -1236,6 +1383,9 @@ impl Session {
         }
         if let Some((bytes, lines)) = run.unread {
             r["unread_before"] = json!({"bytes":bytes,"lines":lines})
+        }
+        if !run.responses.is_empty() {
+            r["responses"] = json!(run.responses)
         }
         if plan.observe {
             // 旁观不识别提示符，不给 device_ready

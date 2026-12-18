@@ -5,7 +5,11 @@ use std::{
     os::unix::net::{UnixListener, UnixStream},
     path::Path,
     process::exit,
+    sync::atomic::{AtomicU8, Ordering::SeqCst},
 };
+
+/// 模拟 U-Boot 自动启动倒数：0 未在倒数，1 倒数中，2 已被按键打断。
+static AUTOBOOT: AtomicU8 = AtomicU8::new(0);
 
 fn event(root: &Path, text: &str) {
     let mut out = OpenOptions::new()
@@ -110,6 +114,8 @@ struct Shell {
     cont: bool,
     calls: u32,
     httpd: bool,
+    /// 倒数中收到按键时不确认并退出，模拟应答的确认丢失
+    drop_key: bool,
 }
 impl Shell {
     fn new(mode: &str) -> Self {
@@ -121,6 +127,7 @@ impl Shell {
             cont: false,
             calls: 0,
             httpd: true,
+            drop_key: false,
         }
     }
     fn start(&self) {
@@ -146,6 +153,15 @@ impl Shell {
     fn input(&mut self, data: &[u8], ack: &mut dyn FnMut()) -> bool {
         let mut acked = false;
         for &b in data {
+            // 倒数中的任意字节打断自动启动，停在 U-Boot 提示符
+            if AUTOBOOT.compare_exchange(1, 2, SeqCst, SeqCst).is_ok() {
+                if self.drop_key {
+                    return false;
+                }
+                self.mode = "bootloader".into();
+                rx(b"\r\n=> ");
+                continue;
+            }
             if b == 3 {
                 self.hang = false;
                 self.cont = false;
@@ -284,6 +300,29 @@ impl Shell {
                 rx(format!("{tail}{prompt}").as_bytes());
                 later(300, "\r\nU-Boot 2020.01\r\n".into());
                 later(600, "Starting kernel ...\r\n\r\nOpenWrt login: ".into());
+                return;
+            }
+            "uboot" => {
+                // uboot <秒数> [mute]：模拟重启进入 U-Boot 自动启动倒数，每秒刷新一次尾行；
+                // 倒数中收到任意字节即停在 => 提示符（mute 时不确认并退出），倒数结束则启动系统回到 shell
+                let secs = num(1);
+                self.drop_key = arg(2) == "mute";
+                AUTOBOOT.store(1, SeqCst);
+                let prompt = self.prompt.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    rx(format!("\r\nU-Boot 2020.01\r\nHit any key to stop autoboot: {secs:2} ").as_bytes());
+                    for n in (0..secs).rev() {
+                        std::thread::sleep(std::time::Duration::from_millis(1000));
+                        if AUTOBOOT.load(SeqCst) != 1 {
+                            return;
+                        }
+                        rx(format!("\x08\x08\x08{n:2} ").as_bytes());
+                    }
+                    if AUTOBOOT.compare_exchange(1, 0, SeqCst, SeqCst).is_ok() {
+                        rx(format!("\r\nStarting kernel ...\r\n\r\n{prompt}").as_bytes());
+                    }
+                });
                 return;
             }
             "cat" if arg(1) == "/proc/version" => out = "Linux version 5.4.213 (test)\r\n".into(),

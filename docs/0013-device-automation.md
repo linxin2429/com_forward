@@ -40,6 +40,7 @@
 | 执行并检查一条命令 | expect `{session_id, command, expect}` | 1 |
 | 复现脚本 | expect `{command:[...]}`，失败即停并指出哪一步 | 1 |
 | 重启后等登录 | expect `{command:"reboot", until:["login:"], timeout_ms:50000}`，超时后按 next 调用 `{continue:"<call_id>"}`。重启前先回到提示符不会提前结束（§3.6） | 2～3 |
+| 重启并停在 U-Boot | expect `{command:"reboot", respond:[{when:"Hit any key to stop autoboot", send:" "}], until:["=> "], timeout_ms:50000}`，倒数出现时由服务立即按键（§4.7） | 1 |
 | 升级固件后等登录（数分钟） | 同上发出命令；超时后在后台运行 next 中的 shell 续等循环，结束时被唤醒一次。不能后台运行或连不上服务时改为反复 continue | 2 |
 | 命令卡住 | 超时结果的 next 给出 `{interrupt:"<call_id>"}`，调用一次回到提示符 | 1 |
 | 修复前后对比 | status `{session_id, label:"before"}`，改动后 `{session_id, baseline:"before"}` 只返回差异 | 2 |
@@ -88,11 +89,12 @@ Agent 传入的模式默认为**区分大小写的子串**。以 `re:` 开头时
 | continuation | profile | 仅尾行 | 结束，判为失败（shell 等待续行） |
 | expect | 参数 | 完整行与尾行 | 不结束，记录首次命中。结束时未全部命中则失败 |
 | reject | 参数 | 完整行与尾行 | 不结束，记录首次命中，命中即失败 |
+| respond | 参数 | 调用开始后收到的完整行与尾行 | 不结束，立即发送应答后继续扫描，见 §4.7 |
 | alerts | profile | 完整行，含执行前未读数据 | 输出期间命中立即结束并失败，例如 panic、Oops。未读数据中命中只报告 |
 | noise | profile | 完整行 | 从输出和断言中剔除，只计数 |
 
 - **尾行稳定期**：尾行上的命中须在尾行连续 settle（profile 设定，默认 100 ms）未变后才生效，期间尾行变长或成为完整行则重判。这样分片恰好停在 `# ` 时不会误判提示符。
-- **优先级**：按视图行顺序取第一个产生结束的行。同一行内依次为 alerts、退出标记、until、continuation、提示符。
+- **优先级**：按视图行顺序取第一个产生结束的行。同一行内依次为 alerts、退出标记、until、respond、continuation、提示符；命中 until 的行不再应答。
 - reject 不立即结束，Agent 拿到的是完整输出和失败原因。设备级故障用 profile 的 alerts 立即结束。
 
 ### 3.3 提示符来源
@@ -151,6 +153,7 @@ Agent 传入的模式默认为**区分大小写的子串**。以 `re:` 开头时
 | prompt / profile | 临时覆盖，通常不填 |
 | timestamps | true 时 output 每行前加 `[+秒.毫秒] ` 到达时间，见 §4.5。continue、interrupt 沿用原调用的设置 |
 | observe / from | 旁观等待，不占用会话，见 §4.6。from 为旁观起点：`now`（默认）、`unread` 或游标数值 |
+| respond | 1～4 条 `{when, send, encoding?, line_ending?, times?}`，输出命中 when 时立即发送 send，见 §4.7。continue 沿用原调用的规则与剩余次数 |
 
 不提供编码、行尾、游标、稳定期、回显开关等参数。需要时在 profile 中设置，或改用 read、write。
 
@@ -231,6 +234,7 @@ sequenceDiagram
 | state / reason | 会话 closed 时给出 |
 | time_source / timestamps_unknown | 带 timestamps 时给出 `time_source:"worker"`；有无法确定时间的行时给出其行数 |
 | observed | 旁观调用时为 true，此时不给 device_ready（§4.6） |
+| responses | 本次调用发送的应答 `[{when, at_ms, bytes}]`，at_ms 为相对调用开始的毫秒数；没有应答时省略（§4.7） |
 
 next 的生成规则：
 
@@ -260,13 +264,33 @@ next 的生成规则：
 
 `observe:true` 用于“出现 panic 就通知我”这类不需要独占设备的等待。旁观调用期间，其他 Agent、CLI 和控制台照常读写该会话。
 
-- 不取操作许可，不移动共享读位置，不使命令的续等状态失效，不发送任何字节（包括就绪检查的行尾）。只能与 until、expect、reject、timeout_ms、max_output_bytes、timestamps、profile、from 同用；带 command、interrupt、prompt、exit_code 时返回 INVALID_ARGUMENT，不发送任何字节。
+- 不取操作许可，不移动共享读位置，不使命令的续等状态失效，不发送任何字节（包括就绪检查的行尾）。只能与 until、expect、reject、timeout_ms、max_output_bytes、timestamps、profile、from 同用；带 command、interrupt、prompt、exit_code、respond 时返回 INVALID_ARGUMENT，不发送任何字节。
 - 从私有游标扫描接收环，起点由 from 决定：`now` 为调用时的接收尾，`unread` 为共享读位置，数值为指定游标（不能大于 end_cursor）。
 - 规则为 until、expect、reject 和 profile 的告警，提示符和续行不结束旁观。结束条件只有 until、告警、超时、断开和数据丢失。命中 until 且断言满足时 ok=true；不带 until 时只能以告警、超时或断开结束，ok 为 false。
 - 超时后服务保存旁观续等状态，`{observe:true, continue:"<call_id>"}` 从上次的私有游标续等，规则和已命中的断言沿用原调用，不接受 until 等规则参数和 from。旁观续等状态与命令的续等状态分开保存，互不影响。每个会话的进行中旁观调用与旁观续等状态合计至多 8 份，第 9 份返回 RESOURCE_LIMIT（resource=observers）。10 分钟未使用的状态被回收。续等调用被取消时状态放回。
 - 结果结构与只等待的 expect 相同，另给 `observed:true`，不给 device_ready。私有游标落后于接收环起点时 ended_by=data_lost，给出 `incomplete:{lost_bytes}`，ok=false，状态不保存。raw 照常给出游标，但不提交共享读位置。
 - 超时时 next 给出 `{observe:true, continue}` 与带 `--observe` 的后台续等循环（§11.4）。
 - 旁观调用进行期间续期会话的空闲计时，会话不会因空闲到期；status 会话信息给出 `observers`（进行中的旁观调用数）。后台循环两轮之间的间隔很短，空闲计时从每轮结束时重新开始。
+
+### 4.7 命中应答
+
+`respond` 用于响应窗口只有一两秒的交互，例如 U-Boot 的 `Hit any key to stop autoboot: 3`、`Please press Enter to activate this console.`。规则命中后由服务在本次调用内立即发送，不经过模型推理。
+
+| 字段 | 说明 |
+| --- | --- |
+| when | 匹配模式，写法同 until（子串或 `re:`），计入单次调用 32 条规则上限 |
+| send | 1～256 字节（按 encoding 解码后） |
+| encoding | `utf8`（默认）或 `hex`，同 write |
+| line_ending | `none`（默认）、`cr`、`lf`、`crlf`，追加在 send 之后 |
+| times | 最多触发次数，1～16，默认 1。在整个调用（命令列表各步与 continue）内累计 |
+
+- 只有含本次调用开始之后收到字节的行和尾行可以触发，调用前已在接收环中的数据不触发。尾行命中同样要等 settle 稳定期，倒数刷新时不会在尾行未稳定时误触发。同一行（含尾行刷新后成为的完整行）只在首次命中时应答，此时同时命中的各条规则各发送一次；同一行同时命中 until 时以 until 结束，不再应答。
+- 命中后扫描停下，经共享写入路径发送并等待写入确认，再从停下的位置继续扫描。应答只在两次写入之间进行，不与命令、就绪检查的行尾同时在途。结束条件仍是 until、提示符、退出码、告警、超时或断开。就绪检查和 interrupt 期间不应答。
+- 可以带 command（含命令列表，每步都生效），也可以只等待；可以与 until、expect、reject 同用。超时后续等状态保存规则和剩余次数，continue 时已用完次数的规则不再触发。不能与 observe 同用。
+- 不能用来回答登录或口令：when 含 password、passwd、passphrase、login、username、密码、口令等提示词，正则能命中典型的登录、口令提示，或子串是典型提示的片段（3 个字符以上）、字面文本命中内置或 profile 的 login、password 状态模式时，返回 INVALID_ARGUMENT（field=`respond[i].when`），不发送任何字节。这是文本启发式，不能证明正则不会命中口令提示。
+- 应答与其他写入一样经过控制台仲裁：控制台接管或正在输入时不发送，整次调用返回 CONSOLE_CONTROL。写入未确认时返回 WRITE_UNCERTAIN，不重发，续等状态清除。两种错误的 details.step 均为 `respond`，并给出 call_id 和已完成步骤。
+- 日志中每次应答记一条 Tx 和一条 mark：`{"op":"respond","call":"<call_id>","phase":"respond","when":…,"bytes":…}`。log_mode=off 时只保留在内存中。
+- 从尾行稳定到提交写入的服务端延迟为一次扫描循环，通常在毫秒级，不含串口发送与 Worker 写入时间。
 
 ## 5. status
 
@@ -473,7 +497,7 @@ list、open、read、write、close 沿用现有描述，开头补“串口”二
 
 - expect 和带 session_id 的 status 在入口取得操作许可并持有到结果提交，开始时续期空闲计时。
 - 单次调用硬截止仍为入口后 50 秒。就绪探测、各命令、退出码后的提示符确认、中断都从同一截止中扣减。每次写入前按 [0004](0004-session.md) 估算发送时间：尚未发送任何命令时不足返回 WRITE_TOO_LARGE；已发送过命令后不足时该步及之后记为 skipped(budget)，按 §4.3 以结果返回。
-- 所有写入经现有 Pending 路径，每一步写入前重新经过会话的写入仲裁（与 [0014](0014-console.md) 的人工控制台输入共用），不因调用已持有许可而跳过。任一步 WRITE_UNCERTAIN 时整次调用返回该错误，details 增加 `call_id`、`step`（ready、命令序号、interrupt 或快照项 key）和已完成步骤的 ok 列表。快照已完成项保存为 complete=false，details 给出 snapshot_id。不重试任何写入，续等状态清除。其他在已发送命令后发生的问题按 §4.3 以结果返回。
+- 所有写入经现有 Pending 路径，每一步写入前重新经过会话的写入仲裁（与 [0014](0014-console.md) 的人工控制台输入共用），不因调用已持有许可而跳过。任一步 WRITE_UNCERTAIN 时整次调用返回该错误，details 增加 `call_id`、`step`（ready、命令序号、interrupt、respond 或快照项 key）和已完成步骤的 ok 列表。快照已完成项保存为 complete=false，details 给出 snapshot_id。不重试任何写入，续等状态清除。其他在已发送命令后发生的问题按 §4.3 以结果返回。
 - 客户端取消（含 CLI 进程退出导致的断开；rmcp 3.15.0 在 JSON 响应模式下断开即取消请求）时，未提交的写入取消，已提交的写入由 drive 任务结算。未提交结果不移动共享读位置，不保存续等状态，不更新快照标签索引。
 - 日志新增 mark 记录，仅 text 和 binary 模式写出：
 
@@ -555,6 +579,7 @@ Codex 同样按服务名加命名空间，显示为 `mcp__com-forward__status` �
 | 布尔字段：只写参数名为 true，false 须显式写出 | `interrupt: true`、`exit_code: false` | `--interrupt`、`--exit-code=false` |
 | 字符串或布尔二选一的字段：带值为字符串，不带值为 true | `continue: "x_…"`、`interrupt: "x_…"` | `--continue x_…`、`--interrupt x_…` |
 | 字符串或数字二选一的字段：能解析为非负整数时为数字，否则为字符串 | `from: "unread"`、`from: 4096` | `--from unread`、`--from 4096` |
+| 对象数组：每个值是一个 JSON 对象，重复传参 | `respond: [{when: "Hit any key", send: " "}]` | `--respond '{"when":"Hit any key","send":" "}'` |
 | 原样传入参数对象，与逐项参数互斥 | 整个 arguments | `--json '{...}'`，`--json -` 从 stdin 读取 |
 
 - 每个工具都有对应命令，每个 schema 字段都有对应参数，不设别名或 CLI 专用参数。`exec`、`wait` 不另起命令：发命令并等待、只等待都用 `expect`，区别只在是否给 `--command`。
