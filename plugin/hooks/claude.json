@@ -1,0 +1,16 @@
+{
+  "description": "会话启动时按需安装或升级本机 com-forward 服务",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.sh\"",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

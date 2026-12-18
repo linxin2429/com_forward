@@ -6,15 +6,63 @@ com-forward 为 Codex 和 Claude Code 提供串口插件。设备接在远程 Li
 
 一个会话独占一个串口。多个客户端可以接续同一会话，**共享读位置**。重新打开客户端后，用 `serial_sessions` 找回仍在运行的会话。
 
-## 从源码安装
+## 从插件市场安装
 
 | 环境 | 要求 |
 | --- | --- |
 | 本机 | Linux x64、systemd 用户服务、OpenSSH 8.4 或更新版本及 `sftp` |
-| 构建 | rustup、Rust 1.100.1、Make、Python 3.11+、GNU binutils、tar、musl 和 MinGW-w64 链接工具 |
 | 远端 | Linux x64 或 Windows x64，允许 SSH 直连和 SFTP，登录用户可在主目录写入并执行程序、有权访问串口 |
 
-在仓库根目录执行。以下命令使用默认的 Cargo 输出目录，打包时会同时构建两个平台的 Worker。
+本仓库的 `dist` 分支是两个客户端共用的插件市场，插件内附带预编译的本机服务和两个平台的 Worker。服务程序静态链接，不依赖本机 glibc 版本。按所用客户端执行一组命令。
+
+**Claude Code**
+
+```bash
+claude plugin marketplace add 'linxin2429/com_forward#dist'
+claude plugin install com-forward@com-forward --scope user
+```
+
+**Codex**
+
+```bash
+codex plugin marketplace add linxin2429/com_forward --ref dist
+codex plugin add com-forward@com-forward
+```
+
+插件在每次会话启动时检查本机服务：
+
+- 未安装时安装并启动当前用户的 `com-forward.service`，入口为 `~/.local/bin/com-forward`。
+- 已安装的版本低于插件版本时，若服务没有打开的串口会话就自动升级，否则跳过并提示，关闭会话后重新打开客户端即可升级。
+- 版本相同或更高时不做改动，也不输出内容。
+- 卸载服务前请先卸载插件，否则下次会话会重新安装。
+
+Codex 首次运行插件钩子前需要用户确认。启动 Codex 后按提示在 `/hooks` 中信任 com-forward 的会话启动钩子，然后重新打开会话。插件每次更新后 Codex 都会要求重新确认。Claude Code 无需确认。
+
+安装后重新打开客户端，运行 `claude mcp get plugin:com-forward:com-forward` 或 `codex mcp get com-forward` 检查注册。两个客户端各有七个工具，均连接 `http://127.0.0.1:17836/mcp`。插件通过本机程序获取认证头，无需设置令牌。
+
+### 更新
+
+客户端按插件版本号判断更新，每个版本发布后内容不再改变。
+
+- **Claude Code**：第三方市场默认不自动更新。在 `/plugin` 的 **Marketplaces** 标签中选择 `com-forward` 并开启自动更新后，Claude Code 会在后台检查并下载新版本，运行 `/reload-plugins` 或下次启动时生效。也可以随时执行 `claude plugin marketplace update com-forward` 和 `claude plugin update com-forward@com-forward`。
+- **Codex**：执行 `codex plugin marketplace upgrade com-forward`，再执行 `codex plugin add com-forward@com-forward` 安装新版本，并在 `/hooks` 中重新信任钩子。
+
+插件更新后，下一次会话启动时由钩子升级本机服务。
+
+### 从本地插件迁移
+
+之前通过本仓库目录安装过 `com-forward@com-forward-local` 时，先卸载它再安装市场版本，避免两个插件登记同名的 MCP 服务。已安装的服务、主机登记、凭据和日志都会保留。
+
+```bash
+claude plugin uninstall com-forward@com-forward-local --scope user
+codex plugin remove com-forward@com-forward-local
+```
+
+从手动注册迁移时，确认原来的用户级 `com-forward` 指向同一本机服务，再按需执行 `codex mcp remove com-forward` 或 `claude mcp remove com-forward --scope user`。同名独立配置可能遮蔽插件。
+
+## 从源码安装
+
+除上表的本机要求外，构建需要 rustup、Rust 1.100.1、Make、Python 3.11+、GNU binutils、tar、musl 和 MinGW-w64 链接工具。在仓库根目录执行。以下命令使用默认的 Cargo 输出目录，打包时会同时构建两个平台的 Worker。
 
 ```bash
 rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
@@ -22,37 +70,22 @@ rustup target add --toolchain 1.100.1 x86_64-unknown-linux-musl x86_64-pc-window
 make package
 (
   cd target/dist &&
-  sha256sum -c com-forward-0.1.1-linux-x64.tar.gz.sha256 &&
-  tar -xzf com-forward-0.1.1-linux-x64.tar.gz &&
-  ./com-forward-0.1.1-linux-x64/com-forward install
+  sha256sum -c com-forward-0.1.2-linux-x64.tar.gz.sha256 &&
+  tar -xzf com-forward-0.1.2-linux-x64.tar.gz &&
+  ./com-forward-0.1.2-linux-x64/com-forward install
 )
 ```
 
 安装会启用并启动当前用户的 `com-forward.service`。请使用普通用户运行，升级前先结束正在使用的会话。确认 `~/.local/bin` 已加入 `PATH`，运行 `com-forward status` 检查服务版本和会话数量。
 
-## 安装客户端插件
-
-先安装 0.1.1 或更高版本的本机服务。在仓库根目录执行所需客户端的命令。两端都使用本仓库作为本地插件市场，请保留仓库路径。插件通过本机程序获取认证头，启动客户端时无需设置令牌。
-
-**Codex**
-
-```bash
-codex plugin marketplace add "$PWD"
-codex plugin add com-forward@com-forward-local
-codex plugin list --marketplace com-forward-local
-```
-
-**Claude Code**
+开发插件时可把本仓库作为本地市场 `com-forward-local`。它只含客户端清单，不附带服务程序，会话钩子不会安装或升级服务。
 
 ```bash
 claude plugin marketplace add "$PWD" --scope user
 claude plugin install com-forward@com-forward-local --scope user
-claude plugin details com-forward@com-forward-local
+codex plugin marketplace add "$PWD"
+codex plugin add com-forward@com-forward-local
 ```
-
-从手动注册迁移时，确认原来的用户级 `com-forward` 指向同一本机服务，再按需执行 `codex mcp remove com-forward` 或 `claude mcp remove com-forward --scope user`。同名独立配置可能遮蔽插件。全新安装跳过这一步。
-
-重新打开客户端，运行 `codex mcp get com-forward` 或 `claude mcp get plugin:com-forward:com-forward` 检查注册。也可在新会话中要求「用 com-forward 列出已登记的主机和现有会话，不打开设备」。两个客户端各有七个工具，均连接 `http://127.0.0.1:17836/mcp`。
 
 ## 登记远端主机
 
@@ -96,7 +129,15 @@ com-forward host list
 ## 开发与排查
 
 - `make build` 构建本机调试程序，可执行 `target/debug/com-forward --help` 查看命令。安装需要 `make package` 生成的完整目录。
-- `make check` 运行格式检查、Clippy 和工作区测试。默认测试使用模拟通道和 Linux 伪终端，无需真实串口。
+- `make check` 检查版本号一致，运行格式检查、Clippy 和工作区测试。默认测试使用模拟通道和 Linux 伪终端，无需真实串口。
+- `make marketplace` 在 `make package` 的基础上生成 `target/marketplace/`，内容与 `dist` 分支相同，可作为本地市场试装。
 - `com-forward session list` 查看共享会话。`journalctl --user -u com-forward.service -n 100` 查看服务诊断。
+
+### 发布新版本
+
+1. 同时修改 `Cargo.toml`、`Cargo.lock` 和 `plugin/` 下两份 `plugin.json` 中的版本号，运行 `make check`，提交并推送到 `main`。
+2. 推送标签 `v<版本号>`。CI 核对标签与版本号一致、版本高于 `dist` 上已发布的版本。构建和端到端测试通过后更新 `dist` 分支，再从 GitHub 按用户方式安装两个客户端插件并比对服务文件。全部通过后创建 GitHub Release，附带发布包和 SHA-256 校验文件。
+
+每次推送和 PR 的端到端测试会在 CI 主机上从本次构建的市场安装插件，由会话钩子安装服务并连接 MCP。已有更低版本的 Release 时，先安装该版本，再验证钩子的自动升级。
 
 更多细节见 [系统架构](docs/0002-architecture.md)、[MCP 参数与错误](docs/0003-mcp.md)、[SSH 与 Worker 部署](docs/0007-ssh.md)、[服务管理与卸载](docs/0008-management.md) 和 [日志管理](docs/0009-logging.md)。实机验证范围见 [Worker 验证记录](docs/0011-worker-validation.md) 和 [服务与发布包验证记录](docs/0012-service-validation.md)。

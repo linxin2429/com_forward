@@ -1,22 +1,26 @@
 set -euo pipefail
 umask 077
 target="${CARGO_TARGET_DIR:-target}"
-version=$("$target/release/com-forward" --version | cut -d ' ' -f2)
+musl="$target/x86_64-unknown-linux-musl/release"
+version=$("$musl/com-forward" --version | cut -d ' ' -f2)
 name="com-forward-$version-linux-x64"
 stage=$(mktemp -d "$target/package.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 root="$stage/$name"
 linux="$root/workers/linux-x64/com-forward-worker"
 windows="$root/workers/windows-x64/com-forward-worker.exe"
-install -Dm700 "$target/release/com-forward" "$root/com-forward"
-install -Dm600 "$target/x86_64-unknown-linux-musl/release/com-forward-worker" "$linux"
+install -Dm700 "$musl/com-forward" "$root/com-forward"
+install -Dm600 "$musl/com-forward-worker" "$linux"
 install -Dm600 "$target/x86_64-pc-windows-gnu/release/com-forward-worker.exe" "$windows"
 export LC_ALL=C
-readelf -l -d "$linux" > "$stage/elf"
-if grep -E 'INTERP|NEEDED' "$stage/elf"; then
-    echo 'Linux Worker 必须静态链接' >&2
-    exit 1
-fi
+# 服务程序随插件分发到各发行版，与 Linux Worker 一样不能依赖本机 glibc 版本。
+for program in "$root/com-forward" "$linux"; do
+    readelf -l -d "$program" > "$stage/elf"
+    if grep -E 'INTERP|NEEDED' "$stage/elf"; then
+        echo "$(basename "$program") 必须静态链接" >&2
+        exit 1
+    fi
+done
 objdump -p "$windows" > "$stage/pe"
 grep -q 'file format pei-x86-64' "$stage/pe"
 awk '/DLL Name:/ { print tolower($3) }' "$stage/pe" > "$stage/dll"

@@ -362,12 +362,71 @@ fn preflight(paths: &Paths) -> Result<Option<PathBuf>> {
     }
     Ok(old)
 }
-pub fn install(paths: &Paths) -> Result<()> {
+fn release(version: &str) -> Result<(u64, u64, u64)> {
+    let mut parts = version.split('.').map(str::parse::<u64>);
+    match (parts.next(), parts.next(), parts.next(), parts.next()) {
+        (Some(Ok(major)), Some(Ok(minor)), Some(Ok(patch)), None) => Ok((major, minor, patch)),
+        _ => bail!("无法识别版本号 {version}"),
+    }
+}
+// 插件钩子在每次会话启动时调用。返回 None 表示需要安装或升级，否则返回给客户端的说明，空串表示无需输出。
+fn auto_skip(paths: &Paths) -> Result<Option<String>> {
+    if !paths.unit.try_exists()? {
+        return Ok(None);
+    }
+    let current = managed(paths)?;
+    let installed = current
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("发布目录名无效")?;
+    if release(installed)? >= release(VERSION)? {
+        return Ok(Some(String::new()));
+    }
+    if property("ActiveState")? == "active" {
+        let open = admin(paths, "status")?["open_sessions"]
+            .as_u64()
+            .context("服务状态缺少 open_sessions")?;
+        if open > 0 {
+            return Ok(Some(format!(
+                "com-forward 服务 {installed} 有 {open} 个打开的串口会话，未升级到 {VERSION}。关闭这些会话后重新打开客户端即可升级"
+            )));
+        }
+    }
+    Ok(None)
+}
+// 多个客户端会话可能同时启动并触发安装，自动模式拿不到锁时交给正在进行的安装。
+fn install_lock(paths: &Paths, wait: bool) -> Result<Option<File>> {
+    mkdir(&paths.config)?;
+    let file = config::lock_file(&paths.config.join("install.lock"))?;
+    if wait {
+        file.lock()?;
+        return Ok(Some(file));
+    }
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
+    }
+}
+pub fn install(paths: &Paths, auto: bool) -> Result<()> {
+    let Some(_lock) = install_lock(paths, !auto)? else {
+        return Ok(());
+    };
+    if auto && let Some(note) = auto_skip(paths)? {
+        if !note.is_empty() {
+            println!("{note}");
+        }
+        return Ok(());
+    }
     let source = std::env::current_exe()?.parent().unwrap().to_owned();
     verify(&source)?;
     let old = preflight(paths)?;
     let active = old.is_some() && property("ActiveState")? == "active";
     let enabled = old.is_some() && property("UnitFileState")? == "enabled";
+    let previous = old
+        .as_ref()
+        .and_then(|dir| dir.file_name())
+        .map(|name| name.to_string_lossy().into_owned());
     initialize(paths)?;
     let version = stage(paths, &source)?;
     if active {
@@ -425,8 +484,20 @@ pub fn install(paths: &Paths) -> Result<()> {
         }
         bail!("安装失败 {e:#}，已恢复入口。请检查 journalctl --user -u {UNIT}")
     }
+    if auto {
+        // 输出会进入客户端会话上下文，只说明结果和下一步。
+        match previous {
+            Some(previous) if previous != VERSION => {
+                println!("com-forward 服务已从 {previous} 升级到 {VERSION}")
+            }
+            _ => println!(
+                "已安装 com-forward 服务 {VERSION}。用 com-forward host add 登记远端主机后即可使用串口工具"
+            ),
+        }
+        return Ok(());
+    }
     println!(
-        "MCP http://{ADDRESS}/mcp\nToken 文件 {}\n请按仓库 README 安装 Codex 或 Claude Code 插件 com-forward@com-forward-local",
+        "MCP http://{ADDRESS}/mcp\nToken 文件 {}\n客户端插件的安装方法见 README",
         paths.config.join("token").display()
     );
     Ok(())
@@ -442,6 +513,7 @@ pub fn lifecycle(paths: &Paths, action: &str) -> Result<()> {
     }
 }
 pub fn uninstall(paths: &Paths) -> Result<()> {
+    let _lock = install_lock(paths, true)?;
     managed(paths)?;
     let releases = paths.data.join("releases");
     config::check(&releases, true)?;
@@ -542,6 +614,34 @@ mod tests {
         assert!(stage(&paths, &source).is_err());
         assert!(verify(&source).is_err());
         assert!(verify(&release).is_ok());
+
+        // 相同或更新的已安装版本不访问 systemd，静默跳过。
+        assert_eq!(auto_skip(&paths).unwrap().as_deref(), Some(""));
+        let newer = paths.data.join("releases/99.0.0");
+        config::directory(&newer).unwrap();
+        switch(&paths, &newer).unwrap();
+        assert_eq!(auto_skip(&paths).unwrap().as_deref(), Some(""));
+        let invalid = paths.data.join("releases/1.0");
+        config::directory(&invalid).unwrap();
+        switch(&paths, &invalid).unwrap();
+        assert!(auto_skip(&paths).is_err());
+        fs::remove_file(&paths.unit).unwrap();
+        assert_eq!(auto_skip(&paths).unwrap(), None);
+    }
+    #[test]
+    fn release_order_and_install_lock() {
+        assert!(release("0.1.10").unwrap() > release("0.1.9").unwrap());
+        assert!(release("1.0.0").unwrap() > release("0.99.99").unwrap());
+        for invalid in ["", "1", "1.2", "1.2.3.4", "1.2.x", "v1.2.3", "1.2.3-rc1"] {
+            assert!(release(invalid).is_err(), "{invalid}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fixture(dir.path());
+        let held = install_lock(&paths, true).unwrap();
+        assert!(held.is_some());
+        assert!(install_lock(&paths, false).unwrap().is_none());
+        drop(held);
+        assert!(install_lock(&paths, false).unwrap().is_some());
     }
     #[test]
     fn transactions_and_invalid_config() {

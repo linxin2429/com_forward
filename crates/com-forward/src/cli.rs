@@ -14,7 +14,11 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Action {
-    Install,
+    Install {
+        /// 仅在未安装或已安装版本较旧且没有打开的会话时安装，供插件会话钩子调用
+        #[arg(long)]
+        auto: bool,
+    },
     Uninstall,
     Serve,
     #[command(hide = true)]
@@ -73,7 +77,7 @@ pub fn run() -> Result<()> {
     match cli.command {
         Action::Serve => http::serve(paths),
         Action::McpHeaders => install::mcp_headers(&paths),
-        Action::Install => install::install(&paths),
+        Action::Install { auto } => install::install(&paths, auto),
         Action::Uninstall => install::uninstall(&paths),
         Action::Restart => install::lifecycle(&paths, "restart"),
         Action::Stop => install::lifecycle(&paths, "stop"),

@@ -1,0 +1,173 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc-posix
+  CLAUDE_CODE_VERSION: 2.1.352
+  CODEX_VERSION: 0.178.0
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      # 标签发布时还要求标签与版本一致。
+      - id: version
+        run: echo "version=$(bash packaging/check-version.sh ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }})" >> "$GITHUB_OUTPUT"
+      - name: 安装交叉编译工具
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools gcc-mingw-w64-x86-64-posix
+      # 不带参数时按 rust-toolchain.toml 安装固定版本和组件。
+      - run: |
+          rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+      - run: make check
+      - run: make probe-local
+      - run: make marketplace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package
+          path: |
+            target/dist/com-forward-${{ steps.version.outputs.version }}-linux-x64.tar.gz
+            target/dist/com-forward-${{ steps.version.outputs.version }}-linux-x64.tar.gz.sha256
+          if-no-files-found: error
+
+  # 从本次构建的市场按用户方式安装两个客户端插件，再由会话钩子安装或升级服务并连接 MCP。
+  e2e:
+    needs: build
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: package
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} @openai/codex@${CODEX_VERSION}
+      - run: (cd package && sha256sum -c "com-forward-$VERSION-linux-x64.tar.gz.sha256")
+      - run: bash packaging/marketplace.sh "package/com-forward-$VERSION-linux-x64.tar.gz" "$RUNNER_TEMP/marketplace"
+      - run: claude plugin validate --strict "$RUNNER_TEMP/marketplace"
+      - run: claude plugin validate --strict "$RUNNER_TEMP/marketplace/plugin"
+      - name: 启动当前用户的 systemd 管理器
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          for _ in $(seq 30); do
+            [ -S "/run/user/$(id -u)/bus" ] && break
+            sleep 1
+          done
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemctl --user show -p Version --value
+      # 已有更低版本的 Release 时先安装它，验证钩子的升级路径。
+      - name: 下载上一个发布包
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // ""')
+          old=${tag#v}
+          if [ -z "$old" ] || [ "$old" = "$VERSION" ] || [ "$(printf '%s\n%s\n' "$old" "$VERSION" | sort -V | tail -n 1)" != "$VERSION" ]; then
+            echo "没有低于 $VERSION 的 Release，只验证首次安装"
+            exit 0
+          fi
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern "com-forward-$old-linux-x64.tar.gz*" --dir previous
+          (cd previous && sha256sum -c "com-forward-$old-linux-x64.tar.gz.sha256")
+          echo "PREVIOUS=$PWD/previous/com-forward-$old-linux-x64.tar.gz" >> "$GITHUB_ENV"
+      - name: 安装插件并由会话钩子安装服务
+        env:
+          CLAUDE_CONFIG_DIR: ${{ runner.temp }}/claude
+          CODEX_HOME: ${{ runner.temp }}/codex
+        run: |
+          root=$(bash tests/clients.sh "$RUNNER_TEMP/marketplace" "$VERSION" | tail -n 1)
+          bash tests/marketplace.sh "$root" ${PREVIOUS:+"$PREVIOUS"}
+      - if: failure()
+        run: journalctl --user -u com-forward.service -n 100 --no-pager || true
+
+  # 只有版本标签更新 dist。客户端按版本号判断更新，同一版本发布后内容不再改变。
+  dist:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, e2e]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency: dist
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 拒绝发布不高于已发布版本的内容
+        run: |
+          if git fetch --depth 1 origin dist 2>/dev/null; then
+            published=$(git show FETCH_HEAD:plugin/.claude-plugin/plugin.json | jq -r .version)
+            newest=$(printf '%s\n%s\n' "$published" "$VERSION" | sort -V | tail -n 1)
+            if [ "$published" = "$VERSION" ] || [ "$newest" != "$VERSION" ]; then
+              echo "dist 已发布 $published，不能发布 $VERSION" >&2
+              exit 1
+            fi
+          fi
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: package
+      - run: bash packaging/marketplace.sh "package/com-forward-$VERSION-linux-x64.tar.gz" dist
+      - name: 推送 dist 分支
+        env:
+          GH_TOKEN: ${{ github.token }}
+        working-directory: dist
+        run: |
+          git init -q -b dist
+          git add -A
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -q -m "dist: v${VERSION} (${GITHUB_SHA})"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" dist
+
+  # 从 GitHub 上的 dist 分支按用户方式安装，核对两端缓存与本次构建一致后再创建 Release。
+  release:
+    needs: [build, dist]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: package
+          path: package
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} @openai/codex@${CODEX_VERSION}
+      - name: 从 GitHub 市场安装并核对内容
+        env:
+          CLAUDE_CONFIG_DIR: ${{ runner.temp }}/claude
+          CODEX_HOME: ${{ runner.temp }}/codex
+        run: |
+          root=$(bash tests/clients.sh "$GITHUB_REPOSITORY" "$VERSION" | tail -n 1)
+          mkdir unpacked
+          tar -C unpacked -xzf "package/com-forward-$VERSION-linux-x64.tar.gz"
+          for file in com-forward manifest.json workers/linux-x64/com-forward-worker workers/windows-x64/com-forward-worker.exe; do
+            cmp "unpacked/com-forward-$VERSION-linux-x64/$file" "$root/service/$file"
+            cmp "unpacked/com-forward-$VERSION-linux-x64/$file" "$CODEX_HOME/plugins/cache/com-forward/com-forward/$VERSION/service/$file"
+          done
+      - name: 创建 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" package/* --verify-tag --title "$GITHUB_REF_NAME" --generate-notes

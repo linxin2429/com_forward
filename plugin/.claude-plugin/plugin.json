@@ -1,13 +1,15 @@
 {
   "name": "com-forward",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "author": { "name": "com-forward" },
   "description": "通过本机 com-forward 服务访问已登记主机的串口。",
+  "hooks": "./hooks/claude.json",
   "mcpServers": {
     "com-forward": {
       "type": "http",
       "url": "http://127.0.0.1:17836/mcp",
       "headersHelper": "\"$HOME/.local/bin/com-forward\" mcp-headers"
     }
-  }
+  },
+  "network": { "hosts": ["127.0.0.1:17836"] }
 }

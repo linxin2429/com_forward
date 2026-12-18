@@ -11,7 +11,7 @@
 | `~/.local/bin/com-forward`、`~/.local/bin/com-forward-askpass` | 指向当前发布目录内同一可执行程序的链接，由 argv[0] 分派 |
 | `$XDG_DATA_HOME/com-forward/releases/<version>/` | `com-forward`、`workers/linux-x64/com-forward-worker`、`workers/windows-x64/com-forward-worker.exe`、`manifest.json`。本机程序 0700，Worker 作为上传文件保存 |
 | `$XDG_DATA_HOME/com-forward/current` | 原子切换到已验证的版本目录，服务运行期间固定解析后的发布目录 |
-| `$XDG_CONFIG_HOME/com-forward/` | `hosts.json`、`known_hosts`、`token`、`config.lock`，均 0600 |
+| `$XDG_CONFIG_HOME/com-forward/` | `hosts.json`、`known_hosts`、`token`、`config.lock`、`install.lock`，均 0600 |
 | `$XDG_CONFIG_HOME/systemd/user/com-forward.service` | 安装时生成的用户 unit，ExecStart 使用绝对程序路径并正确转义 |
 | `$XDG_RUNTIME_DIR/com-forward/` | 服务单例锁、主连接套接字和登记检查暂存入口 |
 | `$XDG_STATE_HOME/com-forward/logs/` | [会话目录与容量管理](0009-logging.md) |
@@ -35,23 +35,39 @@
 
 CLI 发送管理令牌前，通过用户 systemd 取得服务 MainPID，将 `/proc/net/tcp` 中目标 IPv4 监听套接字的 inode 与 `/proc/<MainPID>/fd/` 中的 socket 链接匹配。监听者不符、服务已退出或无法读取时明确报错。安装或重启后，若主进程仍在启动且端口尚未监听，最多等待 30 秒。
 
-1. `./com-forward install` 预检架构、systemd 用户管理器、OpenSSH 版本、程序与 Worker 清单、目标位置所有权和既有安装。未知同名文件或同版本不同内容明确报错。保留已有配置、信任、Token 和日志。首次创建空登记及信任文件，用系统随机源取 32 字节写为 64 位小写 hex Token，文件末尾一个 LF，读取时只去掉该 LF。
+1. `./com-forward install` 先持有 install.lock 独占锁，`uninstall` 同样持锁，避免并发安装。随后预检架构、systemd 用户管理器、OpenSSH 版本、程序与 Worker 清单、目标位置所有权和既有安装。未知同名文件或同版本不同内容明确报错。保留已有配置、信任、Token 和日志。首次创建空登记及信任文件，用系统随机源取 32 字节写为 64 位小写 hex Token，文件末尾一个 LF，读取时只去掉该 LF。
 2. 在目标文件系统暂存发布目录和 unit，校验后改名。首次安装生成入口链接。升级前停止旧服务，说明升级会结束现有会话。原子切换 current 和 unit，执行 `systemctl --user daemon-reload`、`systemctl --user enable --now com-forward.service`。同版本同内容重装不重置凭据。同名目标仅更新本安装所管理的内容。
 3. unit 使用 `Type=simple`、`ExecStart=<绝对路径> serve`、`UMask=0077`、`Restart=on-failure`、`RestartSec=3s`、`KillMode=mixed`、`TimeoutStopSec=70s`、`WantedBy=default.target`。登录自启，不启用 linger。SIGTERM 由服务先执行 [停机次序](0002-architecture.md)，超时后 systemd 清理整个控制组。
 4. 以管理 status 验证运行版本和地址后才报告成功，打印 MCP URL、Token 文件路径和客户端插件安装提示，禁止打印 Token。失败返回阶段、systemd 诊断位置和当前生效版本。升级失败时恢复安装前的入口、unit 和启停状态，恢复失败也明确列出。已结束会话不能恢复。
 5. `restart` 和 `stop` 调用对应用户 unit 命令并检查最终状态。restart 再做 status 检查。`uninstall` disable --now、删除本安装的 unit、入口及受管发布文件、daemon-reload。保留登记、凭据、Token、信任、日志和远端 Worker，列出保留位置。需清除主机凭据时在卸载前执行 host remove。
 
+### 插件自动安装与升级
+
+`install --auto` 供插件的会话启动钩子调用，其余步骤与 install 相同，只在以下情况动作。
+
+| 当前状态 | 行为 |
+| --- | --- |
+| install.lock 被其他安装持有 | 交给正在进行的安装，静默退出 0 |
+| 未安装，即用户 unit 不存在 | 完整安装，输出一行安装结果 |
+| 已安装版本相同或更高 | 不访问 systemd，静默退出 0，不降级 |
+| 已安装版本较旧，服务运行且有打开的会话 | 不升级，输出会话数和关闭会话后重开客户端的提示 |
+| 已安装版本较旧，服务未运行或没有打开的会话 | 升级，输出原版本和新版本 |
+
+版本按 `主.次.修订` 三段数字比较，无法识别时报错。输出会进入客户端会话上下文，所以只给结果和下一步。检查会话数和停止服务之间仍有短暂窗口，期间新打开的会话会随升级结束。每次升级保留旧的发布目录，卸载时一并删除。
+
+钩子脚本 `plugin/hooks/session-start.sh` 在非 Linux x64 或插件目录不含 `service/` 时直接退出，后者对应仓库内的开发市场。客户端未传递 XDG_RUNTIME_DIR 时使用 `/run/user/<uid>`。Claude Code 和 Codex 替换插件根目录的变量分别为 `${CLAUDE_PLUGIN_ROOT}` 和 `${PLUGIN_ROOT}`，两份钩子配置为 `hooks/claude.json` 和 `hooks/codex.json`，由各自清单的 `hooks` 字段声明。插件目录不使用默认的 `hooks/hooks.json`，避免被另一客户端加载。Codex 按插件内容指纹记录钩子信任，插件每次更新后需用户重新确认。
+
 ### 客户端插件
 
-按 [README](../README.md#安装客户端插件) 安装用户级插件。两个市场清单都指向 `plugin/`。Codex 使用 `http_headers_helper`，Claude Code 使用 `headersHelper`，由客户端调用 `~/.local/bin/com-forward mcp-headers`。该内部入口要求标准输出为管道或套接字，核实监听者归属、文件权限和令牌格式后，才向客户端返回认证头。客户端随后自行建立 HTTP 连接。客户端配置和插件缓存均无需保存令牌。
+按 [README](../README.md#从插件市场安装) 安装用户级插件。`dist` 分支的市场 `com-forward` 和仓库根目录的开发市场 `com-forward-local` 都指向 `plugin/`，前者另含 `plugin/service/` 发布包。Codex 使用 `http_headers_helper`，Claude Code 使用 `headersHelper`，由客户端调用 `~/.local/bin/com-forward mcp-headers`。该内部入口要求标准输出为管道或套接字，核实监听者归属、文件权限和令牌格式后，才向客户端返回认证头。客户端随后自行建立 HTTP 连接。客户端配置和插件缓存均无需保存令牌。
 
 本机程序依赖与用户服务一致的 HOME 和 XDG 目录。Codex 的认证命令在缺少 XDG_RUNTIME_DIR 时使用 `/run/user/<uid>`。如果使用自定义目录，请确认客户端向认证命令传递了对应变量。认证失败时先检查 `com-forward status`，不要单独运行认证命令或记录其输出。
 
-卸载客户端插件不会停止服务或释放会话。按需执行对应命令，再重新打开客户端。
+卸载客户端插件不会停止服务或释放会话。按需执行对应命令，再重新打开客户端。开发市场的插件 ID 为 `com-forward@com-forward-local`。要卸载服务时，先在所有客户端卸载插件，否则下次会话启动时钩子会重新安装。
 
 ```bash
-codex plugin remove com-forward@com-forward-local
-claude plugin uninstall com-forward@com-forward-local --scope user
+codex plugin remove com-forward@com-forward
+claude plugin uninstall com-forward@com-forward --scope user
 ```
 
 ## 2. CLI 与配置模型

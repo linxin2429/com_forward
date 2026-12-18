@@ -76,11 +76,14 @@
 | --- | --- |
 | `make build` | `cargo build --workspace --locked` 构建本机调试版本 |
 | `make test` | `cargo test --workspace --locked`，确保测试夹具和本地 Worker 已构建，含上述全部默认测试及必要文档测试 |
-| `make check` | 依次执行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 make test，失败立即终止 |
-| `make package` | 以锁定依赖构建 release 服务和两个目标 Worker，校验后按 [安装布局](0008-management.md) 生成 manifest、版本化 tar.gz 与 SHA-256 校验文件 |
+| `make check` | 依次执行版本号一致性检查、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 和 make test，失败立即终止 |
+| `make package` | 以锁定依赖构建静态链接的 release 服务和两个目标 Worker，校验后按 [安装布局](0008-management.md) 生成 manifest、版本化 tar.gz 与 SHA-256 校验文件 |
+| `make marketplace` | 由发布包生成 `dist` 分支内容：两个客户端的市场清单、插件和 `plugin/service/` 发布包 |
 | `make test-live` | 仅显式调用，使用下述登记主机和受保护输入。不能成为 test、check 或 package 的依赖 |
 
-提交 Cargo.lock，固定 Rust 工具链版本。dev、test 配置设 `debug=0`、`incremental=true`。缓存键包括系统、目标、Rust 版本和 Cargo.lock 摘要。B1 与 package 需要 `x86_64-pc-windows-gnu` 和 MinGW-w64 链接工具，package 另需 `x86_64-unknown-linux-musl` 和 musl 链接工具。对最终发布字节计算摘要，之后禁止再 strip 或重签。检查 Linux Worker 无动态解释器和共享库依赖，Windows Worker 只依赖目标系统自带 DLL。解压后从包目录完成安装演练。
+提交 Cargo.lock，固定 Rust 工具链版本。dev、test 配置设 `debug=0`、`incremental=true`。缓存键包括系统、目标、Rust 版本和 Cargo.lock 摘要。B1 与 package 需要 `x86_64-pc-windows-gnu` 和 MinGW-w64 链接工具，package 另需 `x86_64-unknown-linux-musl` 和 musl 链接工具。对最终发布字节计算摘要，之后禁止再 strip 或重签。检查服务程序和 Linux Worker 无动态解释器和共享库依赖，Windows Worker 只依赖目标系统自带 DLL。解压后从包目录完成安装演练。
+
+GitHub Actions 的 `.github/workflows/ci.yml` 在推送和 PR 上执行 make check、make probe-local 和 make marketplace，再在 CI 主机上用 `tests/clients.sh` 从本次构建的市场安装两个客户端插件，用 `tests/marketplace.sh` 运行会话钩子安装服务，核对版本并通过 MCP 列出工具。已有更低版本的 Release 时先安装它，验证自动升级。版本标签在此基础上更新 `dist` 分支，从 GitHub 安装并比对服务文件后创建 Release。`tests/marketplace.sh` 会启用当前用户的服务，只能在 CI 主机或一次性容器中运行。
 
 性能记录包含 CPU、内存、工具链、依赖缓存、命令与墙钟时间。分别测量首次构建、无改动热检查、仅修改服务普通源码后的热检查，后两项至少三次并列出各次和中位数。普通改动热检查目标低于 120 秒，超出时分解编译与测试用时。记录空闲、单串口持续接收、两个客户端共享同一会话时服务与 SSH 子进程各自 RSS、PID 数和采样时长。确认只有一个本机服务，不设未经测量的内存门槛。
 

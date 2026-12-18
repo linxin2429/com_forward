@@ -305,6 +305,7 @@ Windows 模拟测试覆盖本机服务对 Windows 返回数据的处理。Window
 | `make test` | 在 Linux 上运行全部自动化测试，含 Mock 和 PTY 集成测试 |
 | `make build` | 构建本机开发版本 |
 | `make package` | 构建 Linux 服务及 Windows、Linux Worker 发布包，需要 musl 目标和 MinGW-w64 链接器 |
+| `make marketplace` | 由发布包生成带服务程序的插件市场，即 `dist` 分支内容 |
 | `make test-live` | 显式执行 Windows 实机验收，独立于日常检查 |
 
 - 复用系统 OpenSSH，按需启用 `rmcp` 服务端功能。Worker 独立编译，修改本机服务无需重新编译远端程序。
