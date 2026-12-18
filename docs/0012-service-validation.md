@@ -62,7 +62,7 @@ python3 -I tests/client_timeout.py 17899 events.jsonl
 
 - 不带进度时，Claude Code 默认截断点在 58～62 秒之间，可由 `MCP_TOOL_TIMEOUT` 放宽。Codex 默认总时限 300 秒，可由 `tool_timeout_sec` 放宽，不受进度影响。
 - 非流式响应时，两个客户端超时都未发送 `notifications/cancelled`，探针的 sleep 照常结束，回写时才发现连接已断开。流式响应时，服务在下一次发送进度时即可发现客户端已放弃。
-- 现行 50 秒预算按 Claude Code 不带进度的默认值留 10 秒余量。带进度的长等待尚未实现。
+- 50 秒预算按 Claude Code 不带进度的默认值留 10 秒余量。服务不用进度通知延长单次调用，因为它对 Codex 的总时限无效。更长的等待由调用方续等。
 
 ## 性能采样
 
