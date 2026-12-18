@@ -97,6 +97,10 @@ async fn request(port: u16, method: &str, path: &str, headers: &str, body: &str)
     (code, body.into())
 }
 const AUTH: &str = "Authorization: Bearer test-only\r\n";
+/// 0013 定稿时七个工具定义的合计字节数（tools/list 中逐个序列化）。
+const TOOLS_0013: usize = 7029;
+/// 已实现的 0015 需求数，每项新增不超过 1 KiB。
+const REQ_0015: usize = 1;
 async fn rpc(port: u16, method: &str, params: Value) -> Value {
     let body = json!({"jsonrpc":"2.0","id":2,"method":method,"params":params}).to_string();
     let (status, text) = request(
@@ -151,10 +155,12 @@ async fn shared_http() {
             assert_eq!(tool["inputSchema"]["additionalProperties"],false);
             assert!(include_str!("../../../docs/0003-mcp.md").contains(&format!("| {} | {} |",tool["name"].as_str().unwrap(),tool["description"].as_str().unwrap())),"{}",tool["name"]);
         }
-        // M1'：expect 与 status 合计不超过 3 KiB
+        // M1'：expect 与 status 合计不超过 3 KiB（0013）；0015 每项需求新增的 schema 与描述不超过 1 KiB
         let size=|t:&Value|t.to_string().len();
         let new:usize=tools.iter().filter(|t|t["name"]=="expect"||t["name"]=="status").map(size).sum();
-        assert!(new<=3072,"expect+status {new} 字节");
+        assert!(new<=3072+REQ_0015*1024,"expect+status {new} 字节");
+        let total:usize=tools.iter().map(size).sum();
+        assert!(total<=TOOLS_0013+REQ_0015*1024,"tools/list {total} 字节");
         let overview=call(port,"status",json!({})).await;
         assert_eq!(overview["version"],env!("CARGO_PKG_VERSION"));
         assert_eq!(overview["hosts"],json!([{"host":"dev","platform":"windows-x64"}]));

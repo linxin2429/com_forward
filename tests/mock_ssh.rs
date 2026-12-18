@@ -24,12 +24,28 @@ fn send(kind: u8, id: u32, body: &[u8]) {
     out.write_all(body).unwrap();
     out.flush().unwrap();
 }
+/// 当前 Unix 毫秒，作为模拟 Worker 的 Rx 时间戳。
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64
+}
 fn rx(text: &[u8]) {
     for chunk in text.chunks(4096) {
-        let mut data = vec![0; 8];
+        let mut data = now_ms().to_be_bytes().to_vec();
         data.extend_from_slice(chunk);
         send(0x90, 0, &data);
     }
+}
+/// 依次发送各段，每段之前等待指定毫秒，用于构造已知的到达间隔。
+fn paced(parts: Vec<(u64, String)>) {
+    std::thread::spawn(move || {
+        for (ms, text) in parts {
+            std::thread::sleep(std::time::Duration::from_millis(ms));
+            rx(text.as_bytes());
+        }
+    });
 }
 fn later(ms: u64, text: String) {
     std::thread::spawn(move || {
@@ -185,6 +201,25 @@ impl Shell {
                 self.hang = true;
                 return rx(b"hanging\r\n");
             }
+            "tick" => {
+                // tick <行数> <间隔毫秒>：立即输出 t0，之后每隔一段时间输出一行
+                let mut parts = vec![(0, "t0\r\n".to_string())];
+                for i in 1..num(1) {
+                    parts.push((num(2), format!("t{i}\r\n")));
+                }
+                let tail = marker.map(|m| format!("\r\n{m}=0\r\n")).unwrap_or_default();
+                parts.push((0, format!("{tail}{}", self.prompt)));
+                return paced(parts);
+            }
+            "frag" => {
+                // frag <间隔毫秒>：一行拆成两帧，间隔之后再输出下一行
+                let tail = marker.map(|m| format!("\r\n{m}=0\r\n")).unwrap_or_default();
+                return paced(vec![
+                    (0, "hel".into()),
+                    (num(1), "lo\r\n".into()),
+                    (num(1), format!("world\r\n{tail}{}", self.prompt)),
+                ]);
+            }
             "oops" => out = "before\r\nInternal error: Oops: 17\r\nafter\r\n".into(),
             "noisy" => out = "a\r\n[   12.345] usb 1-1: new device\r\nb\r\n[   12.400] eth0: link up\r\n".into(),
             "two" => {
@@ -283,7 +318,8 @@ fn shell(root: &Path, name: &str, mode: &str) {
                 event(root, "write");
                 let data = frame[5..].to_vec();
                 fs::write(root.join("last_write"), &data).unwrap();
-                let mut ack = vec![0; 8];
+                // Written 的时间戳取写入前
+                let mut ack = now_ms().to_be_bytes().to_vec();
                 ack.extend((data.len() as u32).to_be_bytes());
                 if !sh.input(&data, &mut || send(0x83, id, &ack)) {
                     return;

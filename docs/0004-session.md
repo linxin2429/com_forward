@@ -81,8 +81,12 @@ struct RxRing {
     position: u64,
     last_rx: Option<Instant>,
     revision: u64,
+    // 按 Rx 帧的 (帧首游标, Worker 时间戳)，供 expect 的按行时间戳使用
+    times: VecDeque<(u64, i64)>,
 }
 ```
+
+时间索引与字节同步淘汰，只保留覆盖 base 的那一项及之后的项，项数上限为 C / 256（至少 64），规则见 [0013 §4.5](0013-device-automation.md)。
 
 以半开区间表示字节。初始 `base=end=position=0`。环容量 C 在打开时按串口参数确定，为 120 秒满速输出的字节数 `ceil(baud / (1 + data_bits + parity_bits + stop_bits)) × 120`，限制在 1048576～16777216 之间，依据见 [0002 §6](0002-architecture.md)。内存按实际接收量增长，不预先分配 C。每次追加 n 个字节写入模 C 的一个或两个连续区间，推进 `end += n`，设置 `base = max(0,end-C)`，更新 last_rx 单调时刻和 revision。position 可以落在 base 之前。保留 revision 变化通知，订阅后先检查状态，等待时比较版本，防止检查和休眠之间漏掉事件。
 

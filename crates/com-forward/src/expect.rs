@@ -1,4 +1,4 @@
-use crate::{Error, Result};
+use crate::{Error, Result, rx::Stamp};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -73,10 +73,33 @@ pub struct Lines {
     line: Vec<u8>,
     // 上一个字节是结束了非空行的 CR，随后的 LF 与其组成同一个行尾
     cr: bool,
+    /// 下一个字节的接收环游标
+    pub pos: u64,
+    /// 当前行首字节的游标，尚无字节时为 None
+    start: Option<u64>,
+    /// 上一次 push 返回的那一行的首字节游标
+    pub done: u64,
 }
 impl Lines {
     /// 消费一个字节，结束一行时返回该行。
     pub fn push(&mut self, b: u8) -> Option<String> {
+        let at = self.pos;
+        self.pos += 1;
+        // 紧跟 CR 的 LF 属于上一行的行尾，不开始新行
+        if self.start.is_none() && !(b == b'\n' && self.cr) {
+            self.start = Some(at)
+        }
+        let line = self.consume(b)?;
+        self.done = self.start.unwrap_or(at);
+        // 强制切分时余下的字节属于下一行
+        self.start = (!self.line.is_empty()).then(|| self.pos - self.line.len() as u64);
+        Some(line)
+    }
+    /// 尾行首字节的游标。
+    pub fn tail_start(&self) -> Option<u64> {
+        self.start
+    }
+    fn consume(&mut self, b: u8) -> Option<String> {
         match self.esc {
             Esc::Text => {}
             Esc::Start => {
@@ -264,7 +287,8 @@ pub struct Output {
     pub total: usize,
     cap: usize,
     lines: usize,
-    empty: usize,
+    /// 延后写入的空行，各带自己的时间前缀
+    empty: Vec<String>,
 }
 fn floor(s: &str, mut i: usize) -> usize {
     while !s.is_char_boundary(i) {
@@ -286,7 +310,7 @@ impl Output {
             total: 0,
             cap,
             lines: 0,
-            empty: 0,
+            empty: vec![],
         }
     }
     fn append(&mut self, s: &str) {
@@ -311,19 +335,19 @@ impl Output {
         self.append(s);
         self.lines += 1;
     }
-    /// 空行延后写入，退出标记前的那一空行可以撤回。
-    pub fn push(&mut self, line: &str) {
+    /// 空行延后写入，退出标记前的那一空行可以撤回。prefix 为时间前缀，不参与匹配。
+    pub fn push(&mut self, line: &str, prefix: &str) {
         if line.is_empty() {
-            self.empty += 1;
+            self.empty.push(prefix.to_owned());
             return;
         }
-        for _ in 0..std::mem::take(&mut self.empty) {
-            self.piece("")
+        for p in std::mem::take(&mut self.empty) {
+            self.piece(p.trim_end())
         }
-        self.piece(line)
+        self.piece(&format!("{prefix}{line}"))
     }
     fn unpush_empty(&mut self) {
-        self.empty = self.empty.saturating_sub(1)
+        self.empty.pop();
     }
     /// 按配额输出：未超出时为全文，否则 output 为尾部，output_head 为开头 1/4。
     pub fn render(&self, quota: usize) -> (String, Option<String>, usize) {
@@ -413,11 +437,36 @@ enum Echo {
     Pending {
         target: String,
         acc: String,
-        lines: Vec<String>,
+        /// 暂存的行与其时间前缀
+        lines: Vec<(String, String)>,
         count: usize,
     },
     Done,
     Unmatched,
+}
+/// 按行时间戳：零点与无法确定时间的行数。
+#[derive(Clone, Debug)]
+struct Clock {
+    /// Worker 时钟的零点，None 时取第一行的时间
+    zero: Option<i64>,
+    unknown: usize,
+}
+/// 游标所在帧的 Worker 时间戳，索引中已没有覆盖该位置的项时为 None。
+fn stamp_at(times: &[Stamp], pos: u64) -> Option<i64> {
+    let i = times.partition_point(|s| s.0 <= pos);
+    (i > 0).then(|| times[i - 1].1)
+}
+/// 相对零点的时间前缀，如 `[+1.412] `。
+pub fn time_prefix(ms: Option<i64>) -> String {
+    match ms {
+        None => "[+?] ".into(),
+        Some(d) => format!(
+            "[{}{}.{:03}] ",
+            if d < 0 { "-" } else { "+" },
+            d.unsigned_abs() / 1000,
+            d.unsigned_abs() % 1000
+        ),
+    }
 }
 fn squeeze(s: &str) -> String {
     s.chars().filter(|c| !c.is_ascii_whitespace()).collect()
@@ -449,8 +498,42 @@ pub struct Step {
     pub exit_code_unknown: bool,
     pub device_ready: bool,
     pub lost: u64,
+    clock: Option<Clock>,
+    /// 本轮扫描区间的接收时间索引，只在启用时间戳时由扫描方提供
+    times: Vec<Stamp>,
 }
 impl Step {
+    /// 启用按行时间戳，zero 为 Worker 时钟的零点，None 时取第一行的时间。
+    pub fn clock(&mut self, zero: Option<i64>) {
+        self.clock = Some(Clock { zero, unknown: 0 })
+    }
+    /// 无法确定时间的行数（索引中已没有对应项）。
+    pub fn unknown_times(&self) -> usize {
+        self.clock.as_ref().map_or(0, |c| c.unknown)
+    }
+    /// 需要的时间索引起点：未结束的行可能始于更早的分片。未启用时间戳时为 None。
+    pub fn times_from(&self, pos: u64) -> Option<u64> {
+        self.clock
+            .as_ref()
+            .map(|_| self.lines.tail_start().unwrap_or(pos).min(pos))
+    }
+    /// 扫描方在送入 pos 起的数据前调用，同步游标与时间索引。
+    pub fn seek(&mut self, pos: u64, times: Vec<Stamp>) {
+        self.lines.pos = pos;
+        self.times = times;
+    }
+    fn prefix(&mut self, start: Option<u64>) -> String {
+        let Some(clock) = &mut self.clock else {
+            return String::new();
+        };
+        match start.and_then(|p| stamp_at(&self.times, p)) {
+            Some(ts) => time_prefix(Some(ts - *clock.zero.get_or_insert(ts))),
+            None => {
+                clock.unknown += 1;
+                time_prefix(None)
+            }
+        }
+    }
     /// sent 为实际发送的文本（不含行尾），用于剔除回显；marker 为退出标记前缀。
     pub fn new(
         rules: &Rules,
@@ -485,6 +568,8 @@ impl Step {
             exit_code_unknown: false,
             device_ready: false,
             lost: 0,
+            clock: None,
+            times: vec![],
         }
     }
     pub fn mode(&self, rules: &Rules) -> Mode {
@@ -501,6 +586,9 @@ impl Step {
     pub fn reset_output(&mut self) {
         self.out = Output::new(self.out.cap);
         self.alerts.clear();
+        if let Some(c) = &mut self.clock {
+            c.unknown = 0
+        }
         if self.end == Some(End::Timeout) {
             self.end = None
         }
@@ -515,7 +603,8 @@ impl Step {
         }
         for (i, &b) in data.iter().enumerate() {
             if let Some(line) = self.lines.push(b) {
-                self.line(rules, line, now);
+                let prefix = self.prefix(Some(self.lines.done));
+                self.line(rules, line, prefix, now);
                 if self.end.is_some() {
                     self.tail = self.lines.tail();
                     return i + 1;
@@ -528,7 +617,7 @@ impl Step {
         }
         data.len()
     }
-    fn line(&mut self, rules: &Rules, line: String, now: Instant) {
+    fn line(&mut self, rules: &Rules, line: String, prefix: String, now: Instant) {
         if let Echo::Pending {
             target,
             acc,
@@ -541,7 +630,7 @@ impl Step {
                 return;
             }
             let part = squeeze(&line);
-            lines.push(line);
+            lines.push((line, prefix));
             if part.is_empty() {
                 return;
             }
@@ -557,12 +646,12 @@ impl Step {
             self.unmatched(rules, now);
             return;
         }
-        self.output(rules, line, now)
+        self.output(rules, line, &prefix, now)
     }
     fn unmatched(&mut self, rules: &Rules, now: Instant) {
         if let Echo::Pending { lines, .. } = std::mem::replace(&mut self.echo, Echo::Unmatched) {
-            for line in lines {
-                self.output(rules, line, now);
+            for (line, prefix) in lines {
+                self.output(rules, line, &prefix, now);
                 if self.end.is_some() {
                     return;
                 }
@@ -579,7 +668,7 @@ impl Step {
             self.reject_hit = Some((r.raw.clone(), clip(line, 256)))
         }
     }
-    fn output(&mut self, rules: &Rules, line: String, now: Instant) {
+    fn output(&mut self, rules: &Rules, line: String, prefix: &str, now: Instant) {
         if rules.noise(&line) {
             self.noise += 1;
             return;
@@ -593,7 +682,7 @@ impl Step {
                 })
             }
             self.check(rules, &line);
-            self.out.push(&line);
+            self.out.push(&line, prefix);
             self.end = Some(End::Alert);
             return;
         }
@@ -610,7 +699,7 @@ impl Step {
             return;
         }
         self.check(rules, &line);
-        self.out.push(&line);
+        self.out.push(&line, prefix);
         if rules.until.iter().any(|r| r.is_match(&line)) {
             self.end = Some(End::Until)
         }
@@ -652,7 +741,8 @@ impl Step {
         if rules.until.iter().any(|r| r.is_match(&tail)) {
             self.finish_echo(rules, now);
             self.check(rules, &tail);
-            self.out.push(&tail);
+            let prefix = self.prefix(self.lines.tail_start());
+            self.out.push(&tail, &prefix);
             self.end = Some(End::Until);
             return None;
         }
@@ -706,7 +796,8 @@ impl Step {
         if end != End::Timeout && !self.tail.is_empty() && !self.echo_tail() {
             let tail = self.tail.clone();
             self.check(rules, &tail);
-            self.out.push(&tail);
+            let prefix = self.prefix(self.lines.tail_start());
+            self.out.push(&tail, &prefix);
         }
         self.end = Some(end);
     }

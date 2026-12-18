@@ -353,7 +353,7 @@ fn echo_variants() {
 fn output_render_quota() {
     let mut out = Output::new(10);
     for line in ["中文行", "abc", "defgh"] {
-        out.push(line)
+        out.push(line, "")
     }
     assert_eq!(out.render(100), ("中文行\nabc\ndefgh".into(), None, 0));
     let (tail, head, omitted) = out.render(8);
@@ -361,4 +361,51 @@ fn output_render_quota() {
     assert_eq!(tail, "bc\ndefgh");
     assert_eq!(omitted, out.total - 8);
     assert!(out.exceeded());
+}
+
+#[test]
+fn line_positions_and_timestamps() {
+    // REQ-11：行首字节游标；时间取行首字节所在帧；索引缺项时为 [+?]；断言不受前缀影响
+    let mut lines = Lines::default();
+    let done: Vec<_> = b"ab\r\ncd\n\r\nef\n"
+        .iter()
+        .filter_map(|&b| lines.push(b).map(|l| (l, lines.done)))
+        .collect();
+    assert_eq!(
+        done,
+        [
+            ("ab".into(), 0),
+            ("cd".into(), 4),
+            (String::new(), 7),
+            ("ef".into(), 9)
+        ]
+    );
+    let r = rules(Prompt::Regex(Rule::profile(r"# $", "prompt").unwrap()));
+    let mut step = Step::new(&r, None, None, 4096, Instant::now());
+    step.clock(Some(900));
+    let times = vec![(0, 1000), (3, 1500), (7, 2250)];
+    // 第一帧只有 "hel"，行的其余部分在下一帧
+    step.seek(0, times.clone());
+    step.feed(&r, b"hel", Instant::now());
+    assert_eq!(step.times_from(3), Some(0));
+    step.seek(3, times);
+    step.feed(&r, b"lo\r\nwor\r\n\r\nx\r\n", Instant::now());
+    assert_eq!(
+        output(&step),
+        "[+0.100] hello\n[+1.350] wor\n[+1.350]\n[+1.350] x"
+    );
+    assert_eq!(step.unknown_times(), 0);
+    // 零点取第一行；索引已没有覆盖该行的项
+    let mut step = Step::new(&r, None, None, 4096, Instant::now());
+    step.clock(None);
+    step.seek(10, vec![(12, 5000)]);
+    step.feed(&r, b"old\r\nnew\r\n", Instant::now());
+    assert_eq!(output(&step), "[+?] old\n[+0.000] new");
+    assert_eq!(step.unknown_times(), 1);
+    assert_eq!(time_prefix(Some(-12)), "[-0.012] ");
+    // 未启用时间戳时不复制索引，输出不变
+    let mut step = Step::new(&r, None, None, 4096, Instant::now());
+    assert_eq!(step.times_from(5), None);
+    step.feed(&r, b"plain\r\n", Instant::now());
+    assert_eq!(output(&step), "plain");
 }

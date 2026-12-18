@@ -692,6 +692,8 @@ pub struct Ack {
     pub start: u64,
     skipped: u64,
     time: Instant,
+    /// Written 的 Worker 时间戳：首次写调用前的时刻
+    pub ts: i64,
 }
 fn busy(c: &Core) -> Error {
     Error::new("SESSION_BUSY", "会话有操作正在执行")
@@ -1208,13 +1210,13 @@ impl Session {
                 match frame.message{
                     Message::Pong=>pings.retain(|(id,_)|*id!=frame.id),
                     Message::Rx{ts,data}=>{
-                        self.core.lock().unwrap().ring.push(&data)?;
+                        self.core.lock().unwrap().ring.push(&data,ts)?;
                         self.changed.send_replace(());
                         if let Some(log)=&log{log.append(false,ts,data)?}
                     }
                     Message::Written{ts,accepted}=>{
                         let p=pending.take().ok_or_else(protocol)?;
-                        let ack=Ack{permit:p.permit,start:p.start,skipped:p.skipped,time:at};
+                        let ack=Ack{permit:p.permit,start:p.start,skipped:p.skipped,time:at,ts};
                         let head=p.data[..p.data.len().min(TX_HEAD)].to_vec();
                         let total=p.data.len();
                         let by_console=matches!(p.by,Source::Console(_));

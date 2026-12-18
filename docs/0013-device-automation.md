@@ -149,6 +149,7 @@ Agent 传入的模式默认为**区分大小写的子串**。以 `re:` 开头时
 | exit_code | 默认随 profile，false 关闭 |
 | max_output_bytes | 4096～262144，默认 16384，数组时为各步合计 |
 | prompt / profile | 临时覆盖，通常不填 |
+| timestamps | true 时 output 每行前加 `[+秒.毫秒] ` 到达时间，见 §4.5。continue、interrupt 沿用原调用的设置 |
 
 不提供编码、行尾、游标、稳定期、回显开关等参数。需要时在 profile 中设置，或改用 read、write。
 
@@ -227,6 +228,7 @@ sequenceDiagram
 | next | 失败或超时时给出 `[{arguments, why}]`，arguments 可直接作为 expect 参数。超时时另给一项 `{shell, why}`，shell 为后台续等命令（§11.4） |
 | raw | `cursor`、`next_cursor`，有覆盖、跳过或保留时再给 lost_bytes、skipped_bytes、pending_bytes。需要原始字节时交给 read |
 | state / reason | 会话 closed 时给出 |
+| time_source / timestamps_unknown | 带 timestamps 时给出 `time_source:"worker"`；有无法确定时间的行时给出其行数 |
 
 next 的生成规则：
 
@@ -241,6 +243,15 @@ next 的生成规则：
 | 输出被截断 | 无。summary 提示可用 raw 游标和 read 查看全文 |
 
 已获操作许可后的超时、断开按成功结果返回，ok=false，与 [0003](0003-mcp.md) 一致。写入未确认、参数错误按错误返回；未就绪只在尚未发送任何命令时按错误返回，已发送命令后按 §4.3 以结果返回。
+
+### 4.5 按行时间戳
+
+用于分析启动耗时、看门狗间隔和重试周期。会话为接收环维护时间索引：每个 Rx 帧记一项 `(帧首游标, Worker 时间戳)`，相邻帧时间戳相同只保留前一项。索引与接收环同步淘汰，项数上限为环容量 / 16 / 16 字节（至少 64 项），内存不超过环容量的 1/16，超出时淘汰最早的项。
+
+- 每个视图行取行首字节（含其前的转义序列）所在帧的时间戳。一行拆成多帧到达时取第一帧。
+- 带命令时每步分别以该步命令写入确认中的 Worker 时间戳（首次写调用前）为零点。只等待时以调用开始的时刻为零点，按最近一帧“Worker 时间减本机收到时间”换算到 Worker 时钟，换算含 SSH 单向时延，零点可能偏早几到几十毫秒；会话尚未收到过数据时取第一行的时间。调用前已到达的未读数据可能为负值。continue 沿用原调用的零点。
+- 前缀格式为 `[+秒.毫秒] `，负值为 `[-…]`，索引中已没有对应项的行为 `[+?] `，并在结果中给出 `timestamps_unknown`。前缀只加在输出上，不参与 expect、reject、until 和提示符匹配，判定结果与不带时间戳时相同。
+- 时间来源为 Worker 时钟（`time_source:"worker"`）。Worker 在串口读返回时取时间，精度受 USB 串口芯片的延迟计时器和驱动读取粒度影响，通常在几到几十毫秒，不承诺毫秒级绝对精度。read 返回原始字节，不加时间戳。
 
 ## 5. status
 

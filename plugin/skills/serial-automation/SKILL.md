@@ -20,6 +20,7 @@ description: 通过 com-forward 串口在嵌入式设备上执行命令、等待
    - 多条命令按顺序执行，失败即停，余下的标为 `skipped`。结果里 `steps` 逐条列出。
    - 等启动、升级完成：`{"command":"reboot","until":["login:"],"timeout_ms":50000}`；只等不发命令时省略 command。
    - 模式默认是子串，`re:` 开头才是正则。
+   - 分析启动耗时、看门狗或重试间隔时加 `"timestamps":true`，output 每行前有 `[+秒.毫秒]`，带命令时以该步命令写入为零点，只等待时以调用开始为零点。时间来自 Worker 时钟，精度通常为几到几十毫秒；`[+?]` 表示该行时间已无法确定。
 4. 改动前后用带 session_id 的 `status` 打标签和对比：先 `{"session_id":"s_…","label":"before"}`，改动后 `{"session_id":"s_…","baseline":"before"}`，只返回差异。
 5. 结束时 `close`。其他人还要用的会话不要关。
 

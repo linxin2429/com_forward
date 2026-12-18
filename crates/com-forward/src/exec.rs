@@ -61,6 +61,8 @@ pub struct Expect {
     pub prompt: Option<String>,
     /// 临时 profile，通常不填
     pub profile: Option<String>,
+    /// 输出每行前加 [+秒] 到达时间（Worker 时钟），零点为该步命令写入时
+    pub timestamps: Option<bool>,
 }
 
 /// 一次执行的规则与命令，超时后随续等状态保存。
@@ -75,6 +77,8 @@ pub struct Plan {
     pub interrupt: Vec<u8>,
     pub ready_timeout: Duration,
     pub prompt_source: &'static str,
+    /// 输出按行加到达时间前缀
+    pub timestamps: bool,
 }
 impl Plan {
     /// 合并参数与 profile。规则总数、模式写法错误在发送任何字节前返回。
@@ -134,6 +138,7 @@ impl Plan {
             interrupt: profile.map_or(vec![3], |p| p.interrupt.clone()),
             ready_timeout: profile.map_or(DEFAULT_READY, |p| p.ready_timeout),
             prompt_source: source,
+            timestamps: false,
         })
     }
 }
@@ -204,17 +209,24 @@ impl Session {
         loop {
             changed.borrow_and_update();
             let now = Instant::now();
-            let (data, closed, lost) = {
+            let (data, closed, lost, times) = {
                 let c = self.core.lock().unwrap();
                 let lost = c.ring.base().saturating_sub(*pos);
                 *pos += lost;
-                (c.ring.copy(*pos, SCAN_CHUNK), c.reason.is_some(), lost)
+                let data = c.ring.copy(*pos, SCAN_CHUNK);
+                // 只在启用时间戳时复制本段的时间索引
+                let times = step
+                    .times_from(*pos)
+                    .map(|from| c.ring.times(from, *pos + data.len() as u64))
+                    .unwrap_or_default();
+                (data, c.reason.is_some(), lost, times)
             };
             if lost > 0 {
                 step.lost += lost;
                 step.stop(rules, End::DataLost, now);
                 return;
             }
+            step.seek(*pos, times);
             *pos += step.feed(rules, &data, now) as u64;
             if step.end.is_some() {
                 return;
@@ -265,6 +277,8 @@ pub struct Run<'a> {
     pub learned: Option<String>,
     /// 已完成步骤的 ok，写入未确认时随错误返回
     pub completed: Vec<Value>,
+    /// 最近一次写入确认的 Worker 时间戳，作为该步时间前缀的零点
+    last_ts: i64,
 }
 impl<'a> Run<'a> {
     pub fn new(
@@ -288,6 +302,7 @@ impl<'a> Run<'a> {
             sent: false,
             learned: None,
             completed: vec![],
+            last_ts: 0,
         }
     }
     /// 经共享写入路径发送；写入未确认或被控制台仲裁拒绝时补充 call_id、步骤与已完成步骤。
@@ -297,6 +312,7 @@ impl<'a> Run<'a> {
             Ok(ack) => {
                 self.permit = ack.permit;
                 self.sent |= command;
+                self.last_ts = ack.ts;
                 Ok(ack.start)
             }
             Err(mut e) => {
@@ -410,6 +426,9 @@ impl<'a> Run<'a> {
         self.cursor.get_or_insert(start);
         self.pos = start;
         let mut step = Step::new(&plan.rules, Some(&sent), marker, max, Instant::now());
+        if plan.timestamps {
+            step.clock(Some(self.last_ts))
+        }
         self.s
             .scan(&mut step, &plan.rules, &mut self.pos, deadline)
             .await;
@@ -551,6 +570,7 @@ impl Session {
             ("reject", a.reject.is_some()),
             ("exit_code", a.exit_code.is_some()),
             ("max_output_bytes", a.max_output_bytes.is_some()),
+            ("timestamps", a.timestamps.is_some()),
         ];
         let modes = usize::from(a.command.is_some())
             + usize::from(a.resume.is_some())
@@ -634,6 +654,7 @@ impl Session {
         plan.commands = commands;
         plan.multi = multi;
         plan.max_output = max_output;
+        plan.timestamps = a.timestamps == Some(true);
         if let Some(on) = a.exit_code {
             plan.exit_code = on
         }
@@ -653,6 +674,7 @@ impl Session {
         }
         let deadline = start + Duration::from_millis(timeout);
         let mut run = Run::new(self, "expect", deadline, permit);
+        let zero = self.core.lock().unwrap().ring.worker_now();
         // continue、interrupt 须与当前续等状态一致，否则不发送任何字节
         let waiting = {
             let c = self.core.lock().unwrap();
@@ -687,7 +709,10 @@ impl Session {
         let interrupted = a.interrupt.is_some();
         let result: Result<()> = async {
             if interrupted {
-                let mut plan = waiting.as_ref().map_or(plan.clone(), |w| w.plan.clone());
+                let original = waiting.as_ref().map_or(plan.clone(), |w| w.plan.clone());
+                // 中断续等中的执行时沿用原调用的时间戳设置，结果据此标注时间来源
+                plan.timestamps = original.timestamps;
+                let mut plan = original;
                 plan.rules.until.clear();
                 run.write(plan.interrupt.clone(), json!("interrupt"), false)
                     .await
@@ -771,6 +796,10 @@ impl Session {
             }
             if plan.commands.is_empty() {
                 let mut step = Step::new(&plan.rules, None, None, plan.max_output, Instant::now());
+                if plan.timestamps {
+                    // 只等待时以调用开始的时刻为零点，按最近一帧的时钟差换算到 Worker 时钟
+                    step.clock(zero)
+                }
                 run.cursor = Some(run.pos);
                 self.scan(&mut step, &plan.rules, &mut run.pos, deadline)
                     .await;
@@ -983,6 +1012,16 @@ impl Session {
         r["call_id"] = json!(run.call_id);
         if plan.prompt_source == "learned" {
             r["prompt_source"] = json!("learned")
+        }
+        if plan.timestamps {
+            r["time_source"] = json!("worker");
+            let unknown: usize = executed
+                .iter()
+                .map(|d| d.step.as_ref().unwrap().unknown_times())
+                .sum();
+            if unknown > 0 {
+                r["timestamps_unknown"] = json!(unknown)
+            }
         }
         let id = &self.id;
         let next = match end {

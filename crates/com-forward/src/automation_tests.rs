@@ -1129,3 +1129,120 @@ async fn cli_full_budget_timeout() {
     assert_eq!(out.code, 3, "{out:?}");
     f.api.0.shutdown().await.unwrap();
 }
+
+/// 解析带时间前缀的输出，返回每行的毫秒数（未知为 None）与正文。
+fn stamped(output: &Value) -> Vec<(Option<i64>, String)> {
+    output
+        .as_str()
+        .unwrap()
+        .lines()
+        .map(|l| {
+            let (stamp, text) = l.strip_prefix('[').unwrap().split_once(']').unwrap();
+            let ms = (stamp != "+?").then(|| {
+                let (s, ms) = stamp.split_once('.').unwrap();
+                let v = s[1..].parse::<i64>().unwrap() * 1000 + ms.parse::<i64>().unwrap();
+                if s.starts_with('-') { -v } else { v }
+            });
+            (ms, text.trim_start().to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn line_timestamps() {
+    within(async {
+        let f = Fixture::new();
+        f.profile(ash());
+        let id = f.shell("", Some("ash"), "off").await;
+        // REQ-11：按已知间隔到达的行，相对时间以命令写入为零点
+        let v = f
+            .expect(&id, json!({"command":"tick 3 300","timestamps":true}))
+            .await
+            .unwrap();
+        assert_eq!(
+            (v["ok"].clone(), v["time_source"].clone()),
+            (json!(true), json!("worker")),
+            "{v}"
+        );
+        assert!(v.get("timestamps_unknown").is_none());
+        let lines = stamped(&v["output"]);
+        let texts: Vec<_> = lines.iter().map(|l| l.1.as_str()).collect();
+        assert_eq!(texts, ["t0", "t1", "t2"], "{v}");
+        let t: Vec<i64> = lines.iter().map(|l| l.0.unwrap()).collect();
+        assert!((0..150).contains(&t[0]), "{t:?}");
+        for w in t.windows(2) {
+            assert!((200..450).contains(&(w[1] - w[0])), "{t:?}");
+        }
+        // 一行拆成两帧到达：取第一个字节所在帧的时间
+        let v = f
+            .expect(&id, json!({"command":"frag 300","timestamps":true}))
+            .await
+            .unwrap();
+        let lines = stamped(&v["output"]);
+        assert_eq!(lines[0].1, "hello", "{v}");
+        assert_eq!(lines[1].1, "world");
+        let (a, b) = (lines[0].0.unwrap(), lines[1].0.unwrap());
+        assert!(a < 150 && b - a >= 450, "{a} {b}");
+        // 断言、退出码和输出正文与不带时间戳时相同
+        for args in [
+            json!({"command":"noisy","expect":["a","re:^b$"],"reject":["usb ["]}),
+            json!({"command":"noisy","expect":["zzz","re:^b$"],"reject":["re:^a$"]}),
+            json!({"command":["echo x","false"]}),
+        ] {
+            let plain = f.expect(&id, args.clone()).await.unwrap();
+            let mut with = args.clone();
+            with["timestamps"] = json!(true);
+            let stamped_v = f.expect(&id, with).await.unwrap();
+            for key in ["ok", "failed_checks", "exit_code", "summary", "ended_by"] {
+                assert_eq!(plain[key], stamped_v[key], "{key} {plain} {stamped_v}");
+            }
+            for (p, s) in [(&plain, &stamped_v)].into_iter().chain(
+                plain["steps"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .zip(stamped_v["steps"].as_array().into_iter().flatten()),
+            ) {
+                if p.get("output").is_some() {
+                    let body: Vec<_> = stamped(&s["output"]).into_iter().map(|l| l.1).collect();
+                    assert_eq!(p["output"].as_str().unwrap(), body.join("\n"));
+                }
+            }
+            assert!(plain.get("time_source").is_none());
+        }
+        // 只等待：以调用开始为零点，之前已到达的未读数据为负值或接近 0
+        f.api
+            .dispatch(
+                "write",
+                json!({"session_id":id,"data":"tick 3 300","line_ending":"cr"}),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let v = f
+            .expect(
+                &id,
+                json!({"until":["t2"],"timestamps":true,"timeout_ms":3000}),
+            )
+            .await
+            .unwrap();
+        let lines = stamped(&v["output"]);
+        let t2 = lines.iter().find(|l| l.1 == "t2").unwrap().0.unwrap();
+        let t0 = lines.iter().find(|l| l.1 == "t0").unwrap().0.unwrap();
+        assert!(t0 <= 50 && (300..700).contains(&t2), "{v}");
+        // continue 与 interrupt 沿用原调用的设置，不接受该参数
+        let e = f
+            .expect(
+                &id,
+                json!({"continue":format!("x_{}", "0".repeat(32)),"timestamps":true}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.code, e.details["field"].clone()),
+            ("INVALID_ARGUMENT", json!("timestamps"))
+        );
+        f.api.0.shutdown().await.unwrap();
+    })
+    .await
+}
