@@ -46,11 +46,18 @@ host、port 分别按 UTF-8 字节编码，仅 ASCII 字母、数字、下划线
 
 seq 表示实际日志顺序。ts 可能相同、逆序或受时钟校正影响。按方向和 seq 拼接解码后的字节可还原该方向已记录的内容，不能将 seq 当作 MCP 接收偏移。
 
+expect 和设备状态采集在开始和结束时各写一条 `dir:"mark"` 记录，只在 text、binary 模式写出，不含 data。字段为 op（expect 或 status）、call（调用的 call_id）、phase（begin 或 end）、rx_cursor（当时的接收尾位置）。expect 结束时附 ended_by 和 ok，以错误结束时附 error；设备状态每项一对，附 item，结束时附该项 status 或 error。mark 的 ts 为服务本机时间，与 Rx、Tx 的 Worker 时间来源不同，只按 seq 对齐。写 mark 前先刷出待拼接的 Rx 余段，使 mark 之前的记录都早于它。按 dir 过滤 rx、tx 的检索不受影响。
+
+```jsonl
+{"ts":"2026-12-18T03:00:00.010Z","seq":41,"dir":"mark","op":"expect","call":"x_0123456789abcdef0123456789abcdef","phase":"begin","rx_cursor":1000}
+{"ts":"2026-12-18T03:00:00.192Z","seq":45,"dir":"mark","op":"expect","call":"x_0123456789abcdef0123456789abcdef","phase":"end","rx_cursor":1206,"ended_by":"exit_code","ok":true}
+```
+
 MCP 的 skipped_bytes 和 lost_bytes 只说明本次读取跳过或环中已覆盖的字节。两者都不改变日志内容。Worker 无法继续可靠投递时终止会话，记录可得的故障原因，禁止在日志里伪造缺失字节或把设备侧未知丢失量折算成游标。
 
 ## 2. 事件、分段和刷新
 
-每个记录会话由一个串行日志任务消费 `{dir, worker_ts, received_at, bytes}`。received_at 为服务收帧时的单调时间。Rx 先进入环，再以不可变字节块投递。Written 校验通过才把原始 Write 字节和写开始时间组成 Tx。日志队列每会话最多 1024 个事件且原始数据最多 1 MiB，任一达到上限且无法接纳新事件时立即报告 LOG_FAILED。停止信号与完成通知独立于数据队列，队列满不能阻塞心跳或故障处理。
+每个记录会话由一个串行日志任务消费 `{dir, worker_ts, received_at, bytes}`。received_at 为服务收帧时的单调时间。Rx 先进入环，再以不可变字节块投递。Written 校验通过才把原始 Write 字节和写开始时间组成 Tx。mark 事件与 Rx、Tx 进入同一队列，每条按 256 字节计入数据上限。日志队列每会话最多 1024 个事件且原始数据最多 1 MiB，任一达到上限且无法接纳新事件时立即报告 LOG_FAILED。停止信号与完成通知独立于数据队列，队列满不能阻塞心跳或故障处理。
 
 | 模式 | Rx | Tx |
 | --- | --- | --- |
@@ -75,7 +82,9 @@ MCP 的 skipped_bytes 和 lost_bytes 只说明本次读取跳过或环中已覆�
 
 单例锁获取后，按目录流式扫描受管元数据及文件长度重建索引，不读取整份 JSONL。已结束资料按 ended_at 恢复。尚无 ended_at 的旧会话填入本次发现时间，标记 SERVICE_INTERRUPTED 和 complete=false，不续写、不修剪可能残缺的尾行。归档已改名但 current 未重建也视作中断。元数据缺失、不可解析、目录归属异常或无法核算时保留现场并报告路径，禁止猜测归属后删除，索引无法安全建立则启动失败。
 
-本机读取不续期、不移动游标。活动中轮转和清理可能与检索并发，需要稳定结果时应先正常关闭并及时取回文件。以下 LOG 使用 serial_open 返回的非空路径。
+本机读取不续期、不移动游标。活动中轮转和清理可能与检索并发，需要稳定结果时应先正常关闭并及时取回文件。以下 LOG 使用 open 返回的非空路径。按 call_id 定位一次 expect 时，取 `select(.dir == "mark" and .call == "x_…")` 两条记录之间的 seq 范围。
+
+设备状态快照不属于会话日志，保存在日志目录旁的 `snapshots/` 目录，不计入日志配额，自有上限为 64 MiB 和 1000 个文件，见 [0013 §5.4](0013-device-automation.md)。log_mode=off 的会话只在内存中保留快照。
 
 ```bash
 tail -n 20 "$LOG"

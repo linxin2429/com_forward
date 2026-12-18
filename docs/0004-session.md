@@ -37,9 +37,10 @@ stateDiagram-v2
 
 ### 并发、续期与取消
 
-1. read、write、close 按 ID 获取引用后立即 try_acquire，失败返回 SESSION_BUSY。取得许可后再验证仍已发布且未释放。read 和 write 持有许可到结果提交，write 含等待全程不可插入其他调用。hosts、list、sessions、status 只取快照。
+1. read、write、expect、带 session_id 的 status 和 close 按 ID 获取引用后立即 try_acquire，失败返回 SESSION_BUSY，details 给出正在进行的 operation 和 since。取得许可后再验证仍已发布且未释放。这些操作持有许可到结果提交，write 含等待全程、expect 含就绪检查到最后一步的全程不可插入其他调用。list 和不带 session_id 的 status 只取快照。
+   expect 与设备状态采集的每次写入（就绪检查的行尾、命令、中断）都经同一 Pending 写入路径和确认槽，与 write 的发送时间估算、WRITE_UNCERTAIN 处理相同，任何一次写入都会清除会话的续等状态。规则见 [0013 §8](0013-device-automation.md)。
 2. 通过校验并获准的操作在开始时更新 last_call_at 和单调活动时间。空闲任务根据 `last_activity + idle_timeout` 唤醒，取得同一许可并重新检查期限和 ID 后才释放。操作未结束则在归还许可时复检。不为拒绝、心跳、推送、列表、读取本地文件续期。closed 读取可续期。服务停机和 CLI 强制关闭由管理层发出取消信号，见 [0008](0008-management.md)。
-3. 客户端取消被服务感知时，未提交的写入直接取消。已提交的写入由独立任务持有许可和确认槽，继续到确认、失败或原截止时间，不能随着 HTTP future 的 drop 丢失状态。取消未完成的等待不移动读位置。已提交读结果后响应丢失无法回滚，可显式传旧游标重读。打开成功但返回时客户端断开，可用 sessions 找回。
+3. 客户端取消被服务感知时，未提交的写入直接取消。已提交的写入由独立任务持有许可和确认槽，继续到确认、失败或原截止时间，不能随着 HTTP future 的 drop 丢失状态。取消未完成的等待不移动读位置。已提交读结果后响应丢失无法回滚，可显式传旧游标重读。打开成功但返回时客户端断开，可用 status 找回。expect 和设备状态采集被取消时不移动共享读位置、不保存续等状态、不更新快照标签。
 4. 锁顺序为先取 Registry 引用并释放映射锁，再取得操作许可，再短暂锁会话数据。访问 by_port 用 ID 比较单独操作。持有环或状态锁时只做内存拷贝和原子状态修改。心跳、收帧、日志故障和断线通知不取操作许可。
 
 ## 2. 原始字节环

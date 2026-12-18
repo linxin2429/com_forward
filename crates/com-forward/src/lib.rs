@@ -1,12 +1,17 @@
+mod call;
 pub mod channel;
 mod cli;
 mod config;
 mod credentials;
+mod exec;
+mod expect;
 mod http;
 mod install;
 mod log;
+mod profile;
 mod rx;
 mod session;
+mod snapshot;
 mod ssh;
 pub use cli::run;
 

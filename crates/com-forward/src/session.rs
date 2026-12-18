@@ -2,9 +2,11 @@ use crate::{
     Error, Result,
     channel::{read_frame, write_frame},
     config::{Host, Paths, Platform},
+    exec::Waiting,
     log::{Logs, Mode, Sink},
-    now, random,
+    now, profile, random,
     rx::{Encoding, Query, Ring, Wait},
+    snapshot::Memory,
     ssh::{Channel, Pool},
     valid_id,
 };
@@ -67,6 +69,8 @@ pub struct Open {
     #[schemars(range(min = 1, max = 4294967295u64))]
     pub idle_timeout_min: Option<u32>,
     pub log_mode: Option<Mode>,
+    #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"))]
+    pub profile: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -100,20 +104,23 @@ impl Write {
         if data.is_empty() {
             return Err(Error::field("data"));
         }
-        let estimate =
-            (data.len() as u64 * frame_bits(settings) * 1000).div_ceil(settings.baud as u64);
-        let remaining = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as u64;
-        if data.len() > 65536 || estimate > remaining {
-            return Err(
-                Error::new("WRITE_TOO_LARGE", "写入字节数或估算时间超过限制").with(
-                    json!({"bytes":data.len(),"estimated_ms":estimate,"remaining_ms":remaining}),
-                ),
-            );
-        }
+        too_large(settings, data.len(), deadline)?;
         Ok((data, query))
     }
+}
+/// 按波特率估算发送时间，超过剩余预算或单次上限时返回 WRITE_TOO_LARGE。
+pub fn too_large(settings: &Settings, len: usize, deadline: Instant) -> Result<()> {
+    let estimate = (len as u64 * frame_bits(settings) * 1000).div_ceil(settings.baud as u64);
+    let remaining = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    if len > 65536 || estimate > remaining {
+        return Err(
+            Error::new("WRITE_TOO_LARGE", "写入字节数或估算时间超过限制")
+                .with(json!({"bytes":len,"estimated_ms":estimate,"remaining_ms":remaining})),
+        );
+    }
+    Ok(())
 }
 fn protocol() -> Error {
     Error::stage("PROTOCOL_ERROR", "channel", "Worker 帧格式或顺序异常")
@@ -242,7 +249,7 @@ impl Registry {
             started: now(),
         })
     }
-    async fn host(&self, name: &str) -> Result<Host> {
+    pub async fn host(&self, name: &str) -> Result<Host> {
         if !crate::config::alias(name) {
             return Err(Error::field("host"));
         }
@@ -255,8 +262,20 @@ impl Registry {
     pub fn log_usage(&self) -> (u64, u64) {
         self.logs.usage()
     }
+    /// 读取端口绑定，格式错误时按配置错误返回。
+    pub async fn bindings(&self) -> Result<Vec<profile::Binding>> {
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || profile::bindings(&paths))
+            .await
+            .map_err(|_| Error::stage("INTERNAL_ERROR", "config", "绑定读取任务中断"))?
+            .map_err(|e| {
+                Error::stage("CONFIG_FAILED", "config", "无法读取或校验 bindings.json")
+                    .with(json!({"stage":"config","cause":e.to_string()}))
+            })
+    }
     pub async fn list(&self, name: String, deadline: Instant) -> Result<Value> {
         let host = self.host(&name).await?;
+        let bindings = self.bindings().await?;
         let mut channel = self.pool.open(&name, &host, deadline).await?;
         let (_, Message::Ports(ports)) = first(&mut channel, Message::List, "", deadline).await?
         else {
@@ -273,10 +292,14 @@ impl Registry {
                 .ports
                 .contains_key(&(name.clone(), port.clone()));
             let description = (!p.description.is_empty()).then_some(p.description);
-            result.insert(
-                port.clone(),
-                json!({"port":port,"description":description,"busy":busy}),
-            );
+            let mut item =
+                json!({"port":port,"description":description,"busy":busy,"profile":null});
+            match profile::bound(&bindings, &name, &host, &port) {
+                Some(Ok(p)) => item["profile"] = json!(p),
+                Some(Err(())) => item["binding_stale"] = json!(true),
+                None => {}
+            }
+            result.insert(port.clone(), item);
         }
         Ok(json!({"ports":result.into_values().collect::<Vec<_>>()}))
     }
@@ -333,6 +356,17 @@ impl Registry {
         if idle.is_zero() || Instant::now().checked_add(idle).is_none() {
             return Err(Error::field("idle_timeout_min"));
         }
+        // 未指定时取端口绑定；不存在或校验失败时不占用端口
+        let profile_name = match args.profile {
+            Some(name) => Some(name),
+            None => match profile::bound(&self.bindings().await?, &args.host, &host, &port) {
+                Some(Ok(name)) => Some(name),
+                _ => None,
+            },
+        };
+        if let Some(name) = &profile_name {
+            profile::compiled(&self.paths, name).await?;
+        }
         let reservation = self.reserve((args.host.clone(), port.clone()))?;
         let id = reservation.id.clone();
         let mut channel = self.pool.open(&args.host, &host, deadline).await?;
@@ -362,6 +396,7 @@ impl Registry {
                 return Err(e);
             }
         };
+        let log = log.map(Arc::new);
         let path = log.as_ref().map(|l| l.path.clone());
         let (commands, rx) = mpsc::channel(1);
         let opened = now();
@@ -373,6 +408,8 @@ impl Registry {
             opened: opened.clone(),
             path: path.clone(),
             idle,
+            profile: profile_name.clone(),
+            log: log.clone(),
             registry: Arc::downgrade(self),
             commands,
             operation: Arc::new(Semaphore::new(1)),
@@ -382,6 +419,10 @@ impl Registry {
                 active: Instant::now(),
                 reason: None,
                 closing: false,
+                op: ("open", now()),
+                learned: None,
+                waiting: None,
+                memory: Memory::default(),
             }),
             changed: watch::channel(()).0,
             closed: watch::channel(None).0,
@@ -397,7 +438,7 @@ impl Registry {
         }
         tokio::spawn(s.clone().drive(channel, seq, rx, reservation, log));
         tokio::spawn(s.idle());
-        Ok(json!({"session_id":id,"log_path":path}))
+        Ok(json!({"session_id":id,"log_path":path,"profile":profile_name}))
     }
     pub fn get(&self, id: &str) -> Result<Arc<Session>> {
         if !valid_id(id, "s_") {
@@ -449,31 +490,42 @@ impl Registry {
         result
     }
 }
-struct Core {
-    ring: Ring,
+pub(crate) struct Core {
+    pub ring: Ring,
     last_call: String,
     active: Instant,
-    reason: Option<Error>,
+    pub reason: Option<Error>,
     closing: bool,
+    /// 最近取得操作许可的操作与时间，SESSION_BUSY 据此说明
+    op: (&'static str, String),
+    /// 无 profile 时学习到的提示符
+    pub learned: Option<String>,
+    /// expect 超时后的续等状态，每会话至多一份
+    pub waiting: Option<Box<Waiting>>,
+    /// log_mode=off 时的内存快照与标签
+    pub memory: Memory,
 }
 impl Core {
-    fn touch(&mut self) {
+    pub fn touch(&mut self) {
         self.last_call = now();
         self.active = Instant::now()
     }
 }
 pub struct Session {
-    id: String,
-    host: String,
-    settings: Settings,
+    pub id: String,
+    pub host: String,
+    pub settings: Settings,
     opened: String,
-    path: Option<std::path::PathBuf>,
+    pub path: Option<std::path::PathBuf>,
     idle: Duration,
-    registry: Weak<Registry>,
-    core: Mutex<Core>,
+    /// 打开时选定的 profile 名，每次调用按文件现状加载
+    pub profile: Option<String>,
+    pub log: Option<Arc<Sink>>,
+    pub registry: Weak<Registry>,
+    pub core: Mutex<Core>,
     operation: Arc<Semaphore>,
     commands: mpsc::Sender<Pending>,
-    changed: watch::Sender<()>,
+    pub changed: watch::Sender<()>,
     closed: watch::Sender<Option<Result<()>>>,
     release: watch::Sender<Option<Result<()>>>,
     stop: CancellationToken,
@@ -487,19 +539,21 @@ struct Pending {
     skipped: u64,
     wait: bool,
 }
-struct Ack {
-    _permit: OwnedSemaphorePermit,
-    start: u64,
+pub struct Ack {
+    /// 写入结算前许可随写入保存在 drive 任务中，调用方取消时其他操作仍须等它结算
+    pub permit: OwnedSemaphorePermit,
+    pub start: u64,
     skipped: u64,
     time: Instant,
 }
-fn busy() -> Error {
+fn busy(c: &Core) -> Error {
     Error::new("SESSION_BUSY", "会话有操作正在执行")
+        .with(json!({"operation":c.op.0,"since":c.op.1}))
 }
 fn closed(reason: &Error) -> Error {
     Error::new("SESSION_CLOSED", "会话已断开").with(json!({"reason":reason}))
 }
-fn uncertain(id: &str, reason: &Error) -> Error {
+pub fn uncertain(id: &str, reason: &Error) -> Error {
     let mut e = Error::new("WRITE_UNCERTAIN", "写入未确认，请勿自动重发")
         .with(json!({"session_id":id,"reason":reason}));
     if let Some(n) = reason.details.get("accepted_bytes") {
@@ -508,33 +562,39 @@ fn uncertain(id: &str, reason: &Error) -> Error {
     e
 }
 impl Session {
-    fn snapshot(&self) -> Value {
+    /// 会话信息（SessionInfo）。
+    pub fn snapshot(&self) -> Value {
         let c = self.core.lock().unwrap();
         let mut v = json!({
             "session_id":self.id,"host":self.host,"port":self.settings.port,
             "state":if c.reason.is_some(){"closed"}else{"open"},
             "opened_at":self.opened,"last_call_at":c.last_call,
             "base_cursor":c.ring.base(),"read_cursor":c.ring.position,"end_cursor":c.ring.end,
-            "log_path":self.path
+            "log_path":self.path,"profile":self.profile
         });
         if let Some(reason) = &c.reason {
             v["reason"] = json!(reason)
         }
+        if let Some(w) = &c.waiting {
+            v["pending_expect"] = json!({"call_id":w.call_id})
+        }
         v
     }
-    fn permit(&self) -> Result<OwnedSemaphorePermit> {
-        self.operation
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| busy())
+    /// 取得操作许可并登记操作名，冲突时返回 SESSION_BUSY 和正在执行的操作。
+    pub fn permit(&self, op: &'static str) -> Result<OwnedSemaphorePermit> {
+        let permit = self.operation.clone().try_acquire_owned();
+        let mut c = self.core.lock().unwrap();
+        let permit = permit.map_err(|_| busy(&c))?;
+        c.op = (op, now());
+        Ok(permit)
     }
     pub async fn read(&self, cursor: Option<u64>, args: Wait, start: Instant) -> Result<Value> {
         let query = args.query(None)?;
-        let _permit = self.permit()?;
+        let _permit = self.permit("read")?;
         let r = {
             let mut c = self.core.lock().unwrap();
             if c.closing {
-                return Err(busy());
+                return Err(busy(&c));
             }
             let r = cursor.unwrap_or(c.ring.position);
             if r > c.ring.end {
@@ -559,19 +619,25 @@ impl Session {
             let _ = timeout_at(wake, changed.changed()).await;
         }
     }
-    pub async fn write(&self, args: Write, deadline: Instant) -> Result<Value> {
-        let (data, query) = args.bytes(&self.settings, deadline)?;
-        let count = data.len();
-        let permit = self.permit()?;
+    /// 共享写入路径：write、expect、设备状态采集的每一次写入都经过这里。
+    /// 写入使续等状态失效；许可随写入交给 drive 任务，确认后随 Ack 交还。
+    pub async fn submit(
+        &self,
+        data: Vec<u8>,
+        deadline: Instant,
+        permit: OwnedSemaphorePermit,
+        wait: bool,
+    ) -> Result<Ack> {
         let (reply, response) = oneshot::channel();
         {
             let mut c = self.core.lock().unwrap();
             if c.closing {
-                return Err(busy());
+                return Err(busy(&c));
             }
             if let Some(e) = &c.reason {
                 return Err(closed(e));
             }
+            c.waiting = None;
             self.commands
                 .try_send(Pending {
                     data,
@@ -580,14 +646,29 @@ impl Session {
                     reply,
                     start: 0,
                     skipped: 0,
-                    wait: query.is_some(),
+                    wait,
                 })
                 .map_err(|_| Error::stage("WORKER_EXITED", "channel", "写通道不可用"))?;
             c.touch();
         }
-        let ack = response
+        response
             .await
-            .map_err(|_| uncertain(&self.id, &protocol()))??;
+            .map_err(|_| uncertain(&self.id, &protocol()))?
+    }
+    pub fn closed_error(&self) -> Option<Error> {
+        self.core.lock().unwrap().reason.as_ref().map(closed)
+    }
+    /// 写入会话日志的 mark 记录。日志故障由 drive 任务发现并关闭会话，这里不重复报告。
+    pub fn mark(&self, v: Value) {
+        if let Some(log) = &self.log {
+            let _ = log.mark(v);
+        }
+    }
+    pub async fn write(&self, args: Write, deadline: Instant) -> Result<Value> {
+        let (data, query) = args.bytes(&self.settings, deadline)?;
+        let count = data.len();
+        let permit = self.permit("write")?;
+        let ack = self.submit(data, deadline, permit, query.is_some()).await?;
         if let Some(query) = query {
             Ok(self
                 .wait(
@@ -612,7 +693,12 @@ impl Session {
             };
             tokio::select! {_=sleep_until(when)=>{},_=self.stop.cancelled()=>return}
             let permit = self.operation.clone().acquire_owned().await.unwrap();
-            if self.core.lock().unwrap().active + self.idle <= Instant::now() {
+            let expired = {
+                let mut c = self.core.lock().unwrap();
+                c.op = ("close", now());
+                c.active + self.idle <= Instant::now()
+            };
+            if expired {
                 self.begin_close("IDLE_TIMEOUT");
                 drop(permit);
                 return;
@@ -625,6 +711,8 @@ impl Session {
             return;
         }
         c.closing = true;
+        c.op = ("close", now());
+        c.waiting = None;
         c.reason.get_or_insert_with(|| {
             Error::new(
                 code,
@@ -657,9 +745,16 @@ impl Session {
         });
     }
     pub async fn close(self: &Arc<Self>, force: bool, code: &'static str) -> Result<Value> {
-        let permit = if force { None } else { Some(self.permit()?) };
-        if !force && self.core.lock().unwrap().closing {
-            return Err(busy());
+        let permit = if force {
+            None
+        } else {
+            Some(self.permit("close")?)
+        };
+        {
+            let c = self.core.lock().unwrap();
+            if !force && c.closing {
+                return Err(busy(&c));
+            }
         }
         self.begin_close(code);
         drop(permit);
@@ -680,7 +775,7 @@ impl Session {
         mut seq: Sequence,
         mut commands: mpsc::Receiver<Pending>,
         reservation: Reservation,
-        log: Option<Sink>,
+        log: Option<Arc<Sink>>,
     ) {
         let mut input = channel.child.input.take().unwrap();
         let mut output = channel.child.output.take().unwrap();
@@ -789,7 +884,7 @@ impl Session {
                     }
                     Message::Written{ts,accepted}=>{
                         let p=pending.take().ok_or_else(protocol)?;
-                        let ack=Ack{_permit:p.permit,start:p.start,skipped:p.skipped,time:at};
+                        let ack=Ack{permit:p.permit,start:p.start,skipped:p.skipped,time:at};
                         if let Some(log)=&log&&let Err(mut e)=log.append(true,ts,p.data){
                             e.details["written_bytes"]=json!(accepted);
                             self.core.lock().unwrap().reason=Some(e.clone());

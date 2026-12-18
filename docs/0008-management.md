@@ -11,10 +11,11 @@
 | `~/.local/bin/com-forward`、`~/.local/bin/com-forward-askpass` | 指向当前发布目录内同一可执行程序的链接，由 argv[0] 分派 |
 | `$XDG_DATA_HOME/com-forward/releases/<version>/` | `com-forward`、`workers/linux-x64/com-forward-worker`、`workers/windows-x64/com-forward-worker.exe`、`manifest.json`。本机程序 0700，Worker 作为上传文件保存 |
 | `$XDG_DATA_HOME/com-forward/current` | 原子切换到已验证的版本目录，服务运行期间固定解析后的发布目录 |
-| `$XDG_CONFIG_HOME/com-forward/` | `hosts.json`、`known_hosts`、`token`、`config.lock`、`install.lock`，可选的 `service.json`，均 0600 |
+| `$XDG_CONFIG_HOME/com-forward/` | `hosts.json`、`known_hosts`、`token`、`config.lock`、`install.lock`，可选的 `service.json`、`bindings.json`，均 0600；`profiles/<name>.json` 目录 0700、文件 0600 |
 | `$XDG_CONFIG_HOME/systemd/user/com-forward.service` | 安装时生成的用户 unit，ExecStart 使用绝对程序路径并正确转义 |
 | `$XDG_RUNTIME_DIR/com-forward/` | 服务单例锁、主连接套接字和登记检查暂存入口 |
 | `$XDG_STATE_HOME/com-forward/logs/` | [会话目录与容量管理](0009-logging.md) |
+| `$XDG_STATE_HOME/com-forward/snapshots/` | 设备状态快照与 `index.json`，至多 64 MiB、1000 个文件，见 [0013 §5.4](0013-device-automation.md) |
 
 发布包解压后的根目录与上表版本目录相同。manifest 的格式如下，示例摘要为占位值。version 取 Cargo 包版本，protocol 必须与编译常量一致，workers 恰含两个平台到 SHA-256 的映射。路径由平台固定推导，禁止从清单接收任意文件名。校验和用于检查包内一致性，安装者需信任发布包来源。
 
@@ -61,6 +62,8 @@ CLI 发送管理令牌前，通过用户 systemd 取得服务 MainPID，将 `/pr
 
 按 [README](../README.md#从插件市场安装) 安装用户级插件。`dist` 分支的市场 `com-forward` 和仓库根目录的开发市场 `com-forward-local` 都指向 `plugin/`，前者另含 `plugin/service/` 发布包。Codex 使用 `http_headers_helper`，Claude Code 使用 `headersHelper`，由客户端调用 `~/.local/bin/com-forward mcp-headers`。该内部入口要求标准输出为管道或套接字，核实监听者归属、文件权限和令牌格式后，才向客户端返回认证头。客户端随后自行建立 HTTP 连接。客户端配置和插件缓存均无需保存令牌。
 
+插件附带 Agent 用法 skill `skills/serial-automation/`。Claude Code 自动发现插件根目录的 `skills/`，Codex 由清单的 `skills` 字段声明。服务在 initialize 中另下发简短的 instructions，客户端未加载 skill 时也能完成基本操作。
+
 本机程序依赖与用户服务一致的 HOME 和 XDG 目录。Codex 的认证命令在缺少 XDG_RUNTIME_DIR 时使用 `/run/user/<uid>`。如果使用自定义目录，请确认客户端向认证命令传递了对应变量。认证失败时先检查 `com-forward status`，不要单独运行认证命令或记录其输出。
 
 卸载客户端插件不会停止服务或释放会话。按需执行对应命令，再重新打开客户端。开发市场的插件 ID 为 `com-forward@com-forward-local`。要卸载服务时，先在所有客户端卸载插件，否则下次会话启动时钩子会重新安装。
@@ -77,12 +80,16 @@ claude plugin uninstall com-forward@com-forward --scope user
 | `host add <alias> --address <addr> --user <user> --platform <platform> --auth <mode> [--port <n>] [--identity-file <path>]` | 只新增，重复别名拒绝。验证、连接检查、提交登记 |
 | `host list` | 离线读快照，输出别名、平台、地址、端口、用户和认证方式，隐藏引用和密码 |
 | `host remove <alias>` | 删除登记及其独占的 Secret Service 条目，保留 known_hosts 和用户密钥文件 |
-| `status`、`session list`、`session close <session_id>` | 访问下述管理接口，close 为强制关闭 |
+| `status`、`list`、`open`、`read`、`write`、`expect`、`close` | 工具命令，与同名 MCP 工具相同，经本机 `/mcp` 调用。参数由工具定义生成（`--kebab-case`，`--json` 原样传参），stdout 为结果或 Error JSON，退出码按工具定义，见 [0013 §11](0013-device-automation.md)。调用前确认监听者是本用户的服务，服务版本与 CLI 不一致时退出码 7 |
+| `session close <session_id>` | 访问下述管理接口强制关闭，与普通 `close` 不同 |
+| `profile list`、`profile show <name>`、`profile check <file>` | 离线读取：列出内置与已登记 profile、digest 和端口绑定（失效的绑定标出），显示内容，校验文件但不登记 |
+| `profile add <file> [--replace]`、`profile remove <name>` | 在 config.lock 下校验并原子写入 `profiles/<name>.json`。同名已存在须加 --replace，不得与内置同名，至多 64 个。删除仍被绑定的 profile 时拒绝 |
+| `profile bind <host> <port> <name>`、`profile unbind <host> <port>` | 在 config.lock 下写 `bindings.json`，记录主机的目标标识。主机删除或改地址后绑定失效，需重新 bind。格式见 [0013 §6.2](0013-device-automation.md) |
 | `config show` | 离线读取 service.json，输出生效值及来源（service.json 或默认） |
 | `config set --log-quota-mib <n>` | 在 config.lock 下校验并原子写入 service.json，提示执行 restart 后生效 |
 | `serve` | 用户服务前台主进程，运行到停机信号，不再派生服务实例 |
 
-别名匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,62}`。address 为 IPv4、无方括号的 IPv6 或合法 ASCII DNS 主机名，不接受协议、内嵌用户、端口或选项。端口 1～65535，默认 22。user 为非空用户名，拒绝控制字符和选项注入，带空格用户名作为一个值传递。platform 只取 linux-x64、windows-x64。CLI 成功退出 0，解析或用法错误 2，其他失败 1，诊断写 stderr。服务不可达直接报告并提供 unit 状态，不能自行启动第二个服务。
+别名匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,62}`。address 为 IPv4、无方括号的 IPv6 或合法 ASCII DNS 主机名，不接受协议、内嵌用户、端口或选项。端口 1～65535，默认 22。user 为非空用户名，拒绝控制字符和选项注入，带空格用户名作为一个值传递。platform 只取 linux-x64、windows-x64。管理命令成功退出 0，解析或用法错误 2，其他失败 1，诊断写 stderr；工具命令的退出码按工具定义。服务不可达直接报告并提供 unit 状态，不能自行启动第二个服务。
 
 `hosts.json` 顶层 schema 为 1，hosts 是别名到 HostSpec 的映射。拒绝重复键、未知版本、未知字段、认证变体不匹配，空登记为 `{"schema":1,"hosts":{}}`。
 
@@ -117,7 +124,7 @@ claude plugin uninstall com-forward@com-forward --scope user
 1. 修改时持有 config.lock 独占文件锁并重新读取完整配置。host add 生成全新引用并暂存凭据，使用 [登记检查](0007-ssh.md) 的临时信任文件。连接失败时删除本次暂存项，不发表登记或信任；清理失败同时报告引用供定位。
 2. 按文件在同目录独占新建临时文件、写完、sync_all、rename、同步父目录。先发布已确认的信任，再以 hosts.json 改名为登记生效点。多个文件和 Secret Service 之间没有跨系统原子提交。登记改名前失败清理本次凭据，已发布的信任保留并明确报告。改名后同步失败报告已可见但持久性未知，不能删除已被引用的凭据。
 3. remove 先移除配置并确认持久化，再清除对应凭据，失败要报告已删除登记和未清除的凭据引用。用户自己的 key、agent 和信任记录不随登记删除。
-4. 服务每次 hosts、list 和 open 读取一个完整快照，文件损坏时失败，不使用旧缓存。已开始的操作沿用原快照，删除登记阻止新的连接操作，现有串口继续到关闭，仍可用 sessions 找回。需要立即断开时用 session close。重用别名且配置改变的规则见 [主连接租约](0007-ssh.md)。
+4. 服务每次 status 总览、list 和 open 读取一个完整快照，文件损坏时失败，不使用旧缓存。已开始的操作沿用原快照，删除登记阻止新的连接操作，现有串口继续到关闭，仍可用 status 找回。需要立即断开时用 session close。重用别名且配置改变的规则见 [主连接租约](0007-ssh.md)。
 
 ## 3. 本机管理 HTTP
 
@@ -126,8 +133,8 @@ claude plugin uninstall com-forward@com-forward --scope user
 | 方法与相对路径 | 输入 | 结果 |
 | --- | --- | --- |
 | GET /status | 无正文 | `{version,pid,started_at,open_sessions,closed_sessions,masters,log_quota_bytes,log_used_bytes}`，masters 为活主连接数，含空闲。后两项为本次启动生效的日志限额和已计入字节 |
-| GET /sessions | 无正文 | 与 serial_sessions 同一快照和 SessionInfo |
-| POST /sessions/{session_id}/close | JSON 空对象 | 与 serial_close 同一释放结果 |
+| GET /sessions | 无正文 | 与 status 总览中的 sessions 同一快照和 SessionInfo |
+| POST /sessions/{session_id}/close | JSON 空对象 | 与 close 同一释放结果，但为强制关闭 |
 
 强制关闭先原子标记 Closing，阻止新调用，唤醒 read 或 wait 返回已到数据和 closed。若写仍未确认则终止通道并向原调用报告 WRITE_UNCERTAIN。等待已有操作归还许可，复用唯一收尾任务；已有关闭任务时只等待该任务，不再发 Close。超时后任务继续，CLI 明确提示查询列表。普通 MCP close 遇到操作冲突仍返回 SESSION_BUSY。
 

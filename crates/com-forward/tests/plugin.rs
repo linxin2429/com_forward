@@ -71,6 +71,13 @@ fn plugin_manifests_and_header_helpers() {
             }])
         );
         assert!(!repo.join("plugin/hooks/hooks.json").exists());
+        // Claude Code 默认发现插件根目录的 skills/，Codex 由清单声明
+        if client == "codex" {
+            assert_eq!(plugin["skills"], "./skills/");
+        }
+        let skill =
+            fs::read_to_string(repo.join("plugin/skills/serial-automation/SKILL.md")).unwrap();
+        assert!(skill.starts_with("---\nname: serial-automation\ndescription: "));
         let servers = plugin["mcpServers"].as_object().unwrap();
         assert_eq!(servers.len(), 1);
         let server = &servers["com-forward"];

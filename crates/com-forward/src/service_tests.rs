@@ -9,10 +9,25 @@ struct Fixture {
     dir: tempfile::TempDir,
     api: Api,
 }
+/// 使用 Fixture 编译出的模拟 ssh 的连接池；模拟 Worker 的行为由 root/failure 决定。
+fn fake_pool(paths: &Paths, root: &std::path::Path) -> Pool {
+    let fake = root.join("ssh");
+    Pool::new(
+        paths.clone(),
+        Programs {
+            ssh: fake.clone(),
+            sftp: fake,
+        },
+        root.into(),
+        HashMap::from([("windows-x64".to_string(), [1; 32])]),
+    )
+}
 impl Fixture {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        // 根目录充当状态目录（logs、snapshots 的父目录），与实际安装一样为 0700
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
         let fake = root.join("ssh");
         let source =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/mock_ssh.rs");
@@ -44,15 +59,7 @@ impl Fixture {
         let worker = root.join("workers/windows-x64/com-forward-worker.exe");
         fs::create_dir_all(worker.parent().unwrap()).unwrap();
         fs::write(worker, "test").unwrap();
-        let pool = Pool::new(
-            paths.clone(),
-            Programs {
-                ssh: fake.clone(),
-                sftp: fake,
-            },
-            root.into(),
-            HashMap::from([("windows-x64".to_string(), [1; 32])]),
-        );
+        let pool = fake_pool(&paths, root);
         // 非默认限额，用于确认 status 报告的是实际生效值
         let logs = Logs::recover(paths.logs.clone(), 512 << 20).unwrap();
         Self {
@@ -72,10 +79,7 @@ impl Fixture {
     }
     async fn open(&self, port: &str) -> Result<Value> {
         self.api
-            .dispatch(
-                "serial_open",
-                json!({"host":"dev","port":port,"log_mode":"off"}),
-            )
+            .dispatch("open", json!({"host":"dev","port":port,"log_mode":"off"}))
             .await
     }
 }
@@ -131,20 +135,35 @@ async fn shared_http() {
         assert_eq!(request(port,"POST","/mcp",AUTH,&" ".repeat((1<<20)+1)).await.0,413);
         let init=rpc(port,"initialize",json!({"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}})).await;
         assert_eq!(init["serverInfo"]["name"],"com-forward");
+        // M1'：instructions 存在且不超过 800 字
+        assert_eq!(init["instructions"],INSTRUCTIONS);
+        assert!(INSTRUCTIONS.chars().count()<=800,"{}",INSTRUCTIONS.chars().count());
         let notification=json!({"jsonrpc":"2.0","method":"notifications/initialized"});
         assert_eq!(request(port,"POST","/mcp",AUTH,&notification.to_string()).await.0,202);
         let list=rpc(port,"tools/list",json!({})).await;
-        assert_eq!(list["tools"].as_array().unwrap().len(),7);
-        let read_schema=list["tools"].as_array().unwrap().iter().find(|t|t["name"]=="serial_read").unwrap();
+        let tools=list["tools"].as_array().unwrap();
+        let mut names:Vec<_>=tools.iter().map(|t|t["name"].as_str().unwrap()).collect();
+        names.sort();
+        assert_eq!(names,["close","expect","list","open","read","status","write"]);
+        let read_schema=tools.iter().find(|t|t["name"]=="read").unwrap();
         assert_eq!(read_schema["inputSchema"]["properties"]["timeout_ms"]["maximum"],com_forward_protocol::CALL_BUDGET_MS,"{read_schema}");
-        for tool in list["tools"].as_array().unwrap(){
+        for tool in tools{
             assert_eq!(tool["inputSchema"]["additionalProperties"],false);
-            assert!(include_str!("../../../docs/0003-mcp.md").contains(&format!("| {} | {} |",tool["name"].as_str().unwrap(),tool["description"].as_str().unwrap())));
+            assert!(include_str!("../../../docs/0003-mcp.md").contains(&format!("| {} | {} |",tool["name"].as_str().unwrap(),tool["description"].as_str().unwrap())),"{}",tool["name"]);
         }
-        assert_eq!(call(port,"serial_hosts",json!({})).await,json!({"hosts":[{"host":"dev","platform":"windows-x64"}]}));
-        assert_eq!(call(port,"serial_open",json!({"host":"dev","port":"com4","other":null})).await["code"],"INVALID_ARGUMENT");
+        // M1'：expect 与 status 合计不超过 3 KiB
+        let size=|t:&Value|t.to_string().len();
+        let new:usize=tools.iter().filter(|t|t["name"]=="expect"||t["name"]=="status").map(size).sum();
+        assert!(new<=3072,"expect+status {new} 字节");
+        let overview=call(port,"status",json!({})).await;
+        assert_eq!(overview["version"],env!("CARGO_PKG_VERSION"));
+        assert_eq!(overview["hosts"],json!([{"host":"dev","platform":"windows-x64"}]));
+        assert_eq!(overview["profiles"][0]["name"],"linux-sh");
+        assert_eq!(overview["log_quota_bytes"],512u64<<20);
+        assert_eq!(call(port,"status",json!({"label":"x"})).await["code"],"INVALID_ARGUMENT");
+        assert_eq!(call(port,"open",json!({"host":"dev","port":"com4","other":null})).await["code"],"INVALID_ARGUMENT");
         assert_eq!(f.events("master"),0);
-        let (a,b,ports)=tokio::join!(call(port,"serial_open",json!({"host":"dev","port":"com4","log_mode":"off","baud_rate":null})),f.open("COM3"),call(port,"serial_list",json!({"host":"dev"})));
+        let (a,b,ports)=tokio::join!(call(port,"open",json!({"host":"dev","port":"com4","log_mode":"off","baud_rate":null})),f.open("COM3"),call(port,"list",json!({"host":"dev"})));
         assert!(a["session_id"].is_string(),"{a}");
         assert!(a["log_path"].is_null());
         assert_eq!(ports["ports"][2]["port"],"COM4","{ports}");
@@ -153,19 +172,19 @@ async fn shared_http() {
         assert_eq!(f.events("exec"),3);
         assert_eq!(f.open("COM4").await.unwrap_err().code,"PORT_BUSY");
         let id=&a["session_id"];
-        let result=call(port,"serial_sessions",json!({})).await;
+        let result=call(port,"status",json!({})).await;
         assert_eq!(result["sessions"].as_array().unwrap().len(),2);
-        let read=call(port,"serial_read",json!({"session_id":id,"until":["OK"]})).await;
+        let read=call(port,"read",json!({"session_id":id,"until":["OK"]})).await;
         assert_eq!(read["matched"],"OK","{read}");
-        let write=call(port,"serial_write",json!({"session_id":id,"data":"AT","line_ending":"crlf","wait":{"until":["AT"]}})).await;
+        let write=call(port,"write",json!({"session_id":id,"data":"AT","line_ending":"crlf","wait":{"until":["AT"]}})).await;
         assert_eq!(write["data"],"AT","{write}");
         assert_eq!(write["skipped_bytes"],0);
-        assert_eq!(call(port,"serial_read",json!({"session_id":id})).await["data"],"\r\n");
-        let written=call(port,"serial_write",json!({"session_id":id,"data":"ff","encoding":"hex","wait":null})).await;
+        assert_eq!(call(port,"read",json!({"session_id":id})).await["data"],"\r\n");
+        let written=call(port,"write",json!({"session_id":id,"data":"ff","encoding":"hex","wait":null})).await;
         assert_eq!(written,json!({"written_bytes":1}));
-        assert_eq!(call(port,"serial_write",json!({"session_id":id,"data":"A","wait":{}})).await["data"],"A");
-        assert_eq!(call(port,"serial_close",json!({"session_id":id})).await["state"],"closed");
-        assert_eq!(call(port,"serial_read",json!({"session_id":id})).await["code"],"SESSION_NOT_FOUND");
+        assert_eq!(call(port,"write",json!({"session_id":id,"data":"A","wait":{}})).await["data"],"A");
+        assert_eq!(call(port,"close",json!({"session_id":id})).await["state"],"closed");
+        assert_eq!(call(port,"read",json!({"session_id":id})).await["code"],"SESSION_NOT_FOUND");
         let path=format!("/admin/v1/sessions/{}/close",b.unwrap()["session_id"].as_str().unwrap());
         assert_eq!(request(port,"POST",&path,AUTH,"{}").await.0,200);
         let (code,text)=request(port,"GET","/admin/v1/status",AUTH,"").await;
@@ -204,20 +223,16 @@ async fn deployment_and_failures() {
         let opened = f.open("COM4").await.unwrap();
         let id = &opened["session_id"];
         let args = json!({"session_id":id,"data":"AT"});
-        let result = f
-            .api
-            .dispatch("serial_write", args.clone())
-            .await
-            .unwrap_err();
+        let result = f.api.dispatch("write", args.clone()).await.unwrap_err();
         assert_eq!(result.code, "WRITE_UNCERTAIN");
         assert_eq!(
-            f.api.dispatch("serial_write", args).await.unwrap_err().code,
+            f.api.dispatch("write", args).await.unwrap_err().code,
             "SESSION_CLOSED"
         );
         assert_eq!(f.events("write"), 1);
         let value = f
             .api
-            .dispatch("serial_read", json!({"session_id":id}))
+            .dispatch("read", json!({"session_id":id}))
             .await
             .unwrap();
         assert_eq!(value["state"], "closed");
@@ -232,13 +247,13 @@ async fn deployment_and_failures() {
 async fn cancellation_and_log() {
     timeout(Duration::from_secs(15),async{
         let f=Fixture::new();
-        let opened=f.api.dispatch("serial_open",json!({"host":"dev","port":"COM4"})).await.unwrap();
+        let opened=f.api.dispatch("open",json!({"host":"dev","port":"COM4"})).await.unwrap();
         let id=&opened["session_id"];
         let path=std::path::Path::new(opened["log_path"].as_str().unwrap());
         let s=f.api.0.get(id.as_str().unwrap()).unwrap();
         let query=json!({"session_id":id,"until":["OK"]});
-        assert_eq!(f.api.dispatch("serial_read",query.clone()).await.unwrap()["matched"],"OK");
-        let mut wait=Box::pin(f.api.dispatch("serial_read",query));
+        assert_eq!(f.api.dispatch("read",query.clone()).await.unwrap()["matched"],"OK");
+        let mut wait=Box::pin(f.api.dispatch("read",query));
         tokio::select!{
             biased;
             _=&mut wait=>panic!("读取提前结束"),
@@ -251,10 +266,10 @@ async fn cancellation_and_log() {
             (json!({"session_id":id,"data":"AT","wait":{"max_bytes":4,"until":["login:"]}}),"INVALID_ARGUMENT"),
             (json!({"session_id":id,"data":"a".repeat(65535),"line_ending":"crlf"}),"WRITE_TOO_LARGE")
         ]{
-            assert_eq!(f.api.dispatch("serial_write",args).await.unwrap_err().code,code)
+            assert_eq!(f.api.dispatch("write",args).await.unwrap_err().code,code)
         }
         assert_eq!(f.events("write"),0);
-        let reply=f.api.dispatch("serial_write",json!({"session_id":id,"data":"AT","line_ending":"crlf","wait":{"until":["AT"]}})).await.unwrap();
+        let reply=f.api.dispatch("write",json!({"session_id":id,"data":"AT","line_ending":"crlf","wait":{"until":["AT"]}})).await.unwrap();
         assert_eq!(reply["cursor"],2);
         let close=s.close(false,"USER_CLOSED").await.unwrap();
         assert_eq!(close["state"],"closed");
@@ -264,7 +279,7 @@ async fn cancellation_and_log() {
         assert_eq!(lines[1]["dir"],"tx");
         f.fail("blocked");
         let id=f.open("COM4").await.unwrap()["session_id"].clone();
-        let mut write=Box::pin(f.api.dispatch("serial_write",json!({"session_id":id,"data":"test"})));
+        let mut write=Box::pin(f.api.dispatch("write",json!({"session_id":id,"data":"test"})));
         tokio::select!{
             biased;
             _=&mut write=>panic!("写入提前结束"),
@@ -288,7 +303,7 @@ fn strict_inputs() {
     let schema = serde_json::to_value(tools()).unwrap();
     for tool in schema.as_array().unwrap() {
         let props = &tool["inputSchema"]["properties"];
-        if tool["name"] == "serial_read" {
+        if tool["name"] == "read" {
             assert_eq!(props["timeout_ms"]["maximum"], 50000);
             assert!(props.get("until").is_some());
         }
@@ -307,7 +322,7 @@ async fn master_deadlines_and_cancellation() {
     let id = active.unwrap()["session_id"].clone();
     assert_eq!(f.events("master"), 1);
     f.api
-        .dispatch("serial_close", json!({"session_id":id}))
+        .dispatch("close", json!({"session_id":id}))
         .await
         .unwrap();
     tokio::task::yield_now().await;
@@ -318,7 +333,7 @@ async fn master_deadlines_and_cancellation() {
     let id = f.open("COM1").await.unwrap()["session_id"].clone();
     assert_eq!(f.events("master"), 1);
     f.api
-        .dispatch("serial_close", json!({"session_id":id}))
+        .dispatch("close", json!({"session_id":id}))
         .await
         .unwrap();
     tokio::task::yield_now().await;
@@ -408,8 +423,8 @@ async fn profile_rss() {
         for _ in 0..30 {
             if phase == "clients" {
                 let (a, b) = tokio::join!(
-                    call(port, "serial_sessions", json!({})),
-                    call(port, "serial_sessions", json!({}))
+                    call(port, "status", json!({})),
+                    call(port, "status", json!({}))
                 );
                 assert_eq!(
                     a["sessions"][0]["session_id"],
@@ -437,7 +452,7 @@ async fn delayed_ack_uses_original_deadline() {
     let id = f.open("COM4").await.unwrap()["session_id"].clone();
     let result = f
         .api
-        .dispatch("serial_read", json!({"session_id":id,"until":["OK"]}))
+        .dispatch("read", json!({"session_id":id,"until":["OK"]}))
         .await
         .unwrap();
     assert_eq!(result["matched"], "OK");
@@ -445,7 +460,7 @@ async fn delayed_ack_uses_original_deadline() {
     let start = Instant::now();
     let task = tokio::spawn(async move {
         api.dispatch(
-            "serial_write",
+            "write",
             json!({"session_id":id,"data":"AT","wait":{"until":["OK"]}}),
         )
         .await
@@ -518,3 +533,6 @@ async fn intermediate_progress_precedes_result() {
     assert!(content.contains("data:"));
     assert!(content.find("notifications/progress").unwrap() < content.find("finished").unwrap());
 }
+
+#[path = "automation_tests.rs"]
+mod automation;

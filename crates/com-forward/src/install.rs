@@ -124,7 +124,8 @@ fn managed(paths: &Paths) -> Result<PathBuf> {
     }
     Ok(version)
 }
-fn owner(paths: &Paths) -> Result<u32> {
+/// 确认 17836 的监听者是本用户安装的服务，返回其 PID。发送 token 前必须调用。
+pub fn owner(paths: &Paths) -> Result<u32> {
     let version = managed(paths)?;
     let pid = property("MainPID")?.parse::<u32>()?;
     ensure!(

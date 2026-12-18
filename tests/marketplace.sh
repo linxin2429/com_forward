@@ -41,4 +41,4 @@ test "$(running)" = "$version"
 test -z "$(hook)"
 result=$("$cli" mcp-headers | python3 -I "$probe")
 echo "MCP $result"
-test "$result" = "$version serial_close serial_hosts serial_list serial_open serial_read serial_sessions serial_write"
+test "$result" = "$version close expect list open read status write"

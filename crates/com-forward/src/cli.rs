@@ -1,13 +1,17 @@
 use crate::{
+    call,
     config::{Auth, Host, Paths, Platform},
-    credentials, http, install, random, valid_id,
+    credentials, http, install, profile, random, valid_id,
 };
 use anyhow::{Context, Result, ensure};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use std::{env, path::PathBuf};
 
 #[derive(Parser)]
-#[command(version, about = "管理远程串口 MCP 用户服务")]
+#[command(
+    version,
+    about = "远程串口 MCP 用户服务。status、list、open、read、write、expect、close 与同名 MCP 工具相同，其余为管理命令"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Action,
@@ -23,15 +27,43 @@ enum Action {
     Serve,
     #[command(hide = true)]
     McpHeaders,
-    Status,
     Restart,
     Stop,
     #[command(subcommand)]
     Host(Hosts),
+    /// 设备配置（提示符、告警、状态命令）与端口绑定
+    #[command(subcommand)]
+    Profile(Profiles),
     #[command(subcommand)]
     Session(Sessions),
     #[command(subcommand)]
     Config(Settings),
+}
+#[derive(Subcommand)]
+enum Profiles {
+    /// 列出内置与已登记的 profile 及端口绑定
+    List,
+    /// 显示 profile 内容
+    Show { name: String },
+    /// 校验 profile 文件，不登记
+    Check { file: PathBuf },
+    /// 登记 profile 文件
+    Add {
+        file: PathBuf,
+        /// 替换同名 profile
+        #[arg(long)]
+        replace: bool,
+    },
+    /// 删除 profile，仍有绑定时拒绝
+    Remove { name: String },
+    /// 把主机端口绑定到 profile，打开该端口时默认使用
+    Bind {
+        host: String,
+        port: String,
+        name: String,
+    },
+    /// 解除端口绑定
+    Unbind { host: String, port: String },
 }
 #[derive(Subcommand)]
 enum Settings {
@@ -46,7 +78,7 @@ enum Settings {
 }
 #[derive(Subcommand)]
 enum Sessions {
-    List,
+    /// 管理员强制关闭会话（普通关闭用 close）
     Close { session_id: String },
 }
 #[derive(Subcommand)]
@@ -85,7 +117,13 @@ pub fn run() -> Result<()> {
         return credentials::askpass(&entry, name == Some("com-forward-enroll"))
             .map_err(|_| anyhow::anyhow!("COM_FORWARD_AUTH_FAILED"));
     }
-    let cli = Cli::parse();
+    let matches = command().get_matches();
+    if let Some((name, sub)) = matches.subcommand()
+        && call::is_tool(name)
+    {
+        std::process::exit(call::run(Paths::load(), name, sub));
+    }
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     let paths = Paths::load()?;
     match cli.command {
         Action::Serve => http::serve(paths),
@@ -159,20 +197,103 @@ pub fn run() -> Result<()> {
                 )
             }
         },
-        action => {
-            let path = match action {
-                Action::Status => "status".into(),
-                Action::Session(Sessions::List) => "sessions".into(),
-                Action::Session(Sessions::Close { session_id }) => {
-                    ensure!(valid_id(&session_id, "s_"), "会话 ID 格式错误");
-                    format!("sessions/{session_id}/close")
-                }
-                _ => unreachable!(),
-            };
-            let response = install::admin(&paths, &path)
+        Action::Profile(p) => profiles(&paths, p),
+        Action::Session(Sessions::Close { session_id }) => {
+            ensure!(valid_id(&session_id, "s_"), "会话 ID 格式错误");
+            let response = install::admin(&paths, &format!("sessions/{session_id}/close"))
                 .context("请检查 systemctl --user status com-forward.service")?;
             println!("{}", serde_json::to_string_pretty(&response)?);
             Ok(())
         }
+    }
+}
+/// 管理命令加上由工具定义生成的七个工具命令。
+fn command() -> clap::Command {
+    Cli::command().subcommands(call::commands())
+}
+fn profiles(paths: &Paths, action: Profiles) -> Result<()> {
+    match action {
+        Profiles::List => {
+            for p in profile::all(paths)? {
+                println!("{}\t{}\t{}", p.name, p.digest(), p.description);
+            }
+            let hosts = paths.snapshot()?.hosts;
+            for b in profile::bindings(paths)? {
+                let stale = hosts
+                    .get(&b.host)
+                    .is_none_or(|h| h.target(&b.host) != b.target);
+                let note = if stale {
+                    "\t失效，需重新 bind"
+                } else {
+                    ""
+                };
+                println!("bind\t{}\t{}\t{}{note}", b.host, b.port, b.profile);
+            }
+        }
+        Profiles::Show { name } => {
+            let p = if name == profile::builtin().name {
+                profile::builtin()
+            } else {
+                profile::load(paths, &name)?.with_context(|| format!("profile {name} 不存在"))?
+            };
+            println!("{}", serde_json::to_string_pretty(&p)?);
+            eprintln!("digest {}", p.digest());
+        }
+        Profiles::Check { file } => {
+            let p = profile::check(&file)?;
+            println!("有效\t{}\t{}", p.name, p.digest());
+        }
+        Profiles::Add { file, replace } => {
+            let p = profile::add(paths, &file, replace)?;
+            println!("已登记\t{}\t{}", p.name, p.digest());
+        }
+        Profiles::Remove { name } => {
+            profile::remove(paths, &name)?;
+            println!("已删除\t{name}");
+        }
+        Profiles::Bind { host, port, name } => {
+            let b = profile::bind(paths, &host, &port, &name)?;
+            println!("已绑定\t{}\t{}\t{}", b.host, b.port, b.profile);
+        }
+        Profiles::Unbind { host, port } => {
+            profile::unbind(paths, &host, &port)?;
+            println!("已解除\t{host}\t{port}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn help_lists_tool_commands() {
+        // C1：工具命令恰为七个，其余是只在 CLI 提供的管理命令
+        let names: Vec<_> = super::command()
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(|c| c.get_name().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "install",
+                "uninstall",
+                "serve",
+                "restart",
+                "stop",
+                "host",
+                "profile",
+                "session",
+                "config",
+                "status",
+                "list",
+                "open",
+                "read",
+                "write",
+                "expect",
+                "close"
+            ]
+        );
+        super::command().debug_assert();
     }
 }

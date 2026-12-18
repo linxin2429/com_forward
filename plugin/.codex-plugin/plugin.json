@@ -3,6 +3,7 @@
   "version": "0.1.2",
   "description": "通过本机 com-forward 服务访问已登记主机的串口。",
   "hooks": "./hooks/codex.json",
+  "skills": "./skills/",
   "mcpServers": {
     "com-forward": {
       "url": "http://127.0.0.1:17836/mcp",
@@ -11,7 +12,7 @@
   },
   "interface": {
     "displayName": "com-forward",
-    "shortDescription": "枚举远端串口，收发数据并管理共享会话",
+    "shortDescription": "在远端串口设备上执行命令、采集状态，收发数据并管理共享会话",
     "category": "Developer Tools",
     "capabilities": ["Read", "Write"],
     "defaultPrompt": ["列出已登记的主机和现有串口会话，不打开设备。"]

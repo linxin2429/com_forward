@@ -256,8 +256,14 @@ impl Logs {
         .map_err(|e| failure("create", &root, e))?
     }
 }
+enum Kind {
+    Rx,
+    Tx,
+    /// 服务端操作的起止标记，ts 为服务本机时间
+    Mark(Value),
+}
 struct Event {
-    tx: bool,
+    kind: Kind,
     ts: i64,
     time: Instant,
     data: Vec<u8>,
@@ -265,7 +271,8 @@ struct Event {
 }
 pub struct Sink {
     pub path: PathBuf,
-    sender: Option<mpsc::SyncSender<Event>>,
+    // 会话与 drive 任务共用，finish 取走后队列关闭
+    sender: Mutex<Option<mpsc::SyncSender<Event>>>,
     capacity: Arc<Semaphore>,
     reason: Arc<Mutex<Option<(Error, bool)>>>,
     pub done: watch::Receiver<Option<Result<()>>>,
@@ -287,13 +294,13 @@ impl Sink {
         });
         Self {
             path,
-            sender: Some(sender),
+            sender: Mutex::new(Some(sender)),
             capacity: Arc::new(Semaphore::new(1 << 20)),
             reason,
             done,
         }
     }
-    pub fn append(&self, tx: bool, ts: i64, data: Vec<u8>) -> Result<()> {
+    fn send(&self, kind: Kind, ts: i64, data: Vec<u8>, weight: usize) -> Result<()> {
         let err = || {
             self.done
                 .borrow()
@@ -304,13 +311,15 @@ impl Sink {
         let permit = self
             .capacity
             .clone()
-            .try_acquire_many_owned(data.len() as u32)
+            .try_acquire_many_owned(weight as u32)
             .map_err(|_| err())?;
         self.sender
-            .as_ref()
+            .lock()
             .unwrap()
+            .as_ref()
+            .ok_or_else(err)?
             .try_send(Event {
-                tx,
+                kind,
                 ts,
                 time: Instant::now(),
                 data,
@@ -318,10 +327,20 @@ impl Sink {
             })
             .map_err(|_| err())
     }
-    pub async fn finish(mut self, reason: Error, opened: bool) -> Result<()> {
+    pub fn append(&self, tx: bool, ts: i64, data: Vec<u8>) -> Result<()> {
+        let n = data.len();
+        self.send(if tx { Kind::Tx } else { Kind::Rx }, ts, data, n)
+    }
+    /// 写入 mark 记录，与 Rx、Tx 共用队列和配额。
+    pub fn mark(&self, v: Value) -> Result<()> {
+        let ts = chrono::Utc::now().timestamp_millis();
+        self.send(Kind::Mark(v), ts, vec![], 256)
+    }
+    pub async fn finish(&self, reason: Error, opened: bool) -> Result<()> {
         *self.reason.lock().unwrap() = Some((reason, opened));
-        self.sender.take();
+        self.sender.lock().unwrap().take();
         self.done
+            .clone()
             .wait_for(Option::is_some)
             .await
             .map_err(|e| failure("flush", &self.path, e))?
@@ -360,8 +379,21 @@ impl Writer {
         self.sync()
     }
     fn event(&mut self, event: Event) -> Result<()> {
-        if self.mode == Mode::Binary || event.tx {
-            return self.line(event.tx, event.ts, &event.data);
+        let tx = match event.kind {
+            Kind::Mark(mut v) => {
+                // 先写出已缓存的接收片段，mark 的 seq 才能反映先后
+                self.segment()?;
+                self.seq += 1;
+                v["seq"] = json!(self.seq);
+                v["ts"] = json!(timestamp(event.ts));
+                v["dir"] = json!("mark");
+                return self.record(&v);
+            }
+            Kind::Tx => true,
+            Kind::Rx => false,
+        };
+        if self.mode == Mode::Binary || tx {
+            return self.line(tx, event.ts, &event.data);
         }
         for chunk in event.data.split_inclusive(|b| *b == b'\n') {
             let mut rest = chunk;
@@ -408,7 +440,10 @@ impl Writer {
             record["encoding"] = json!("base64");
             record["data"] = json!(STANDARD.encode(bytes))
         }
-        let mut line = serde_json::to_vec(&record).unwrap();
+        self.record(&record)
+    }
+    fn record(&mut self, record: &Value) -> Result<()> {
+        let mut line = serde_json::to_vec(record).unwrap();
         line.push(b'\n');
         if self.size + self.batch.len() as u64 + line.len() as u64 > self.logs.rotate
             && self.size + self.batch.len() as u64 > 0

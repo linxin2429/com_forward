@@ -357,6 +357,16 @@ impl Host {
             _ => Ok(()),
         }
     }
+    /// 目标标识：同一别名、地址、端口、用户和平台视为同一台设备，不含认证字段，轮换凭据不影响基线和绑定。
+    pub fn target(&self, name: &str) -> String {
+        let mut hash = Sha256::new();
+        let port = self.port.to_string();
+        for s in [name, &self.address, &port, &self.user, self.platform.name()] {
+            hash.update((s.len() as u64).to_be_bytes());
+            hash.update(s.as_bytes());
+        }
+        hex::encode(hash.finalize())
+    }
     pub fn fingerprint(&self, name: &str) -> String {
         let mut hash = Sha256::new();
         let port = self.port.to_string();

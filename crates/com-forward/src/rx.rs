@@ -142,7 +142,8 @@ pub struct Ring {
     cap: usize,
     pub end: u64,
     pub position: u64,
-    last: Instant,
+    /// 最近一次收到数据的时间
+    pub last: Instant,
 }
 impl Ring {
     pub fn new(cap: usize) -> Self {
@@ -157,6 +158,12 @@ impl Ring {
     }
     pub fn base(&self) -> u64 {
         self.end - self.bytes.len() as u64
+    }
+    /// 复制 from 起至多 max 字节，from 须在 base 与 end 之间。
+    pub fn copy(&self, from: u64, max: usize) -> Vec<u8> {
+        let offset = (from - self.base()) as usize;
+        let end = self.bytes.len().min(offset.saturating_add(max));
+        self.bytes.range(offset..end).copied().collect()
     }
     pub fn push(&mut self, data: &[u8]) -> Result<()> {
         if self.end + data.len() as u64 > SAFE {

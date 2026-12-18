@@ -1,10 +1,10 @@
 # com-forward
 
-com-forward 为 Codex 和 Claude Code 提供串口插件。设备接在远程 Linux 或 Windows 主机上，客户端通过 SSH 列出端口、收发文本或十六进制数据、等待指定回复。
+com-forward 为 Codex 和 Claude Code 提供串口插件。设备接在远程 Linux 或 Windows 主机上，客户端通过 SSH 列出端口、在设备 shell 上执行命令并判断结果、采集和对比设备状态，也可以收发原始文本或十六进制数据。
 
 本机的 Linux 用户服务负责管理 SSH 连接和串口会话。首次访问时，服务通过 SFTP 按需部署远端程序（Worker），再通过 SSH 启动它。远端无需常驻服务，也无需为串口另开网络端口。
 
-一个会话独占一个串口。多个客户端可以接续同一会话，**共享读位置**。重新打开客户端后，用 `serial_sessions` 找回仍在运行的会话。
+一个会话独占一个串口。多个客户端可以接续同一会话，**共享读位置**。重新打开客户端后，用不带参数的 `status` 找回仍在运行的会话。
 
 ## 从插件市场安装
 
@@ -76,7 +76,7 @@ make package
 )
 ```
 
-安装会启用并启动当前用户的 `com-forward.service`。请使用普通用户运行，升级前先结束正在使用的会话。确认 `~/.local/bin` 已加入 `PATH`，运行 `com-forward status` 检查服务版本和会话数量。
+安装会启用并启动当前用户的 `com-forward.service`。请使用普通用户运行，升级前先结束正在使用的会话。确认 `~/.local/bin` 已加入 `PATH`，运行 `com-forward status` 检查服务版本、已登记主机和会话。
 
 开发插件时可把本仓库作为本地市场 `com-forward-local`。它只含客户端清单，不附带服务程序，会话钩子不会安装或升级服务。
 
@@ -105,33 +105,49 @@ com-forward host list
 
 > 列出 com-forward 已登记的主机，再列出 lab 上的串口。只显示端口名称、描述和占用状态，不打开设备。
 
-如果 `serial_hosts` 返回 `lab`，但 `serial_list` 失败，检查用户服务的 SSH 认证环境、远端 SFTP 和执行权限。返回空列表表示枚举成功但没有发现可见端口。`busy` 只反映本服务的占用情况。
+如果 `status` 列出了 `lab`，但 `list` 失败，检查用户服务的 SSH 认证环境、远端 SFTP 和执行权限。返回空列表表示枚举成功但没有发现可见端口。`busy` 只反映本服务的占用情况。
 
 ## 操作串口
 
-| MCP 工具 | 用法 |
-| --- | --- |
-| `serial_hosts`、`serial_list` | 查找已登记的主机和主机上的串口 |
-| `serial_open` | 按主机别名和端口名打开设备，返回 `session_id` 和日志路径 |
-| `serial_read` | 读取已收到的数据，可用 `until` 等待提示符，用 `next_cursor` 续读 |
-| `serial_write` | 发送一次数据，可指定行尾并通过 `wait` 等待回复 |
-| `serial_sessions` | 查看共享会话、读位置和断开原因 |
-| `serial_close` | 释放会话，所有客户端都将失去该会话的接收缓冲区 |
+客户端中的工具名带服务前缀，例如 Claude Code 显示为 `mcp__plugin_com-forward_com-forward__expect`。每个工具都有同名命令行入口 `com-forward <工具名>`，参数写成 `--kebab-case`，也可用 `--json '{...}'` 原样传入，结果 JSON 写到 stdout，退出码见 [0013 §11](docs/0013-device-automation.md)。
 
-默认串口参数为 **115200、8N1、无流控**，会话空闲超时为 30 分钟。每次工具调用最多等待 50 秒，内存中保留约 2 分钟的满速接收数据（1～16 MiB）。服务默认在本机保存收发日志，所有会话合计 1 GiB，超出时删除最早结束的会话日志。用 `com-forward config set --log-quota-mib <MiB>` 调整，`com-forward restart` 后生效。涉及口令等敏感内容时，从打开设备起就设置 `log_mode` 为 `off`。例如，将下面的端口替换为 `serial_list` 返回的目标端口，作为 `serial_open` 的参数。
+| 工具 | 用法 |
+| --- | --- |
+| `status` | 不带参数时查看主机、设备配置（profile）和共享会话；带 `session_id` 时采集设备版本、内存、进程和配置，可打标签并与之前的快照对比 |
+| `list` | 列出主机上的串口及其绑定的 profile |
+| `open` | 按主机别名和端口名打开设备，返回 `session_id` 和日志路径 |
+| `expect` | 在设备 shell 上执行一条或多条命令，等到提示符或退出码，返回成功与否、摘要和输出。超时后用 `continue` 续等，卡住时 `interrupt` |
+| `read` | 读取已收到的原始数据，可用 `until` 等待，用 `next_cursor` 续读 |
+| `write` | 发送一次原始数据，可指定行尾并通过 `wait` 等待回复 |
+| `close` | 释放会话，所有客户端都将失去该会话的接收缓冲区 |
+
+默认串口参数为 **115200、8N1、无流控**，会话空闲超时为 30 分钟。每次工具调用最多等待 50 秒，内存中保留约 2 分钟的满速接收数据（1～16 MiB）。服务默认在本机保存收发日志，所有会话合计 1 GiB，超出时删除最早结束的会话日志。用 `com-forward config set --log-quota-mib <MiB>` 调整，`com-forward restart` 后生效。涉及口令等敏感内容时，从打开设备起就设置 `log_mode` 为 `off`。例如，将下面的端口替换为 `list` 返回的目标端口，作为 `open` 的参数。
 
 ```json
 {"host": "lab", "port": "/dev/ttyUSB0", "baud_rate": 115200, "log_mode": "off"}
 ```
 
-**等待回复超时后，先用 `serial_read` 继续读。** 如果收到 `WRITE_UNCERTAIN` 或写请求的响应丢失，设备可能已经执行指令，请勿自动重发。
+**命令超时后按结果中的 `next` 续等，不要重发命令。** 如果收到 `WRITE_UNCERTAIN` 或写请求的响应丢失，设备可能已经执行指令，请勿自动重发。
+
+### 设备配置
+
+expect 和 status 需要知道设备的提示符、告警关键字和状态命令。没有 profile 时 expect 会从 `#`、`$`、`%` 结尾的提示符自动学习，但带 session_id 的 status 需要 profile。内置 `linux-sh` 适用于常见 Linux shell，可在 open 时传 `"profile": "linux-sh"` 或绑定端口。专用设备可由人登记 profile 并绑定端口，打开该端口时自动使用，格式见 [0013 §6](docs/0013-device-automation.md)。
+
+```bash
+com-forward profile check my-board.json
+com-forward profile add my-board.json
+com-forward profile bind lab /dev/ttyUSB0 my-board
+com-forward profile list
+```
+
+状态命令由人登记，Agent 只能选择执行，请只登记只读命令。
 
 ## 开发与排查
 
 - `make build` 构建本机调试程序，可执行 `target/debug/com-forward --help` 查看命令。安装需要 `make package` 生成的完整目录。
 - `make check` 检查版本号一致，运行格式检查、Clippy 和工作区测试。默认测试使用模拟通道和 Linux 伪终端，无需真实串口。
 - `make marketplace` 在 `make package` 的基础上生成 `target/marketplace/`，内容与 `dist` 分支相同，可作为本地市场试装。
-- `com-forward session list` 查看共享会话。`journalctl --user -u com-forward.service -n 100` 查看服务诊断。
+- `com-forward status` 查看共享会话，`com-forward session close <session_id>` 强制关闭。`journalctl --user -u com-forward.service -n 100` 查看服务诊断。
 
 ### 发布新版本
 

@@ -24,7 +24,281 @@ fn send(kind: u8, id: u32, body: &[u8]) {
     out.write_all(body).unwrap();
     out.flush().unwrap();
 }
+fn rx(text: &[u8]) {
+    for chunk in text.chunks(4096) {
+        let mut data = vec![0; 8];
+        data.extend_from_slice(chunk);
+        send(0x90, 0, &data);
+    }
+}
+fn later(ms: u64, text: String) {
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        rx(text.as_bytes());
+    });
+}
+/// 模拟 BusyBox ash 控制台：回显输入行，按命令名产生输出、退出标记和提示符。
+struct Shell {
+    mode: String,
+    line: Vec<u8>,
+    prompt: String,
+    hang: bool,
+    cont: bool,
+    calls: u32,
+    httpd: bool,
+}
+impl Shell {
+    fn new(mode: &str) -> Self {
+        Self {
+            mode: mode.into(),
+            line: vec![],
+            prompt: "root@dev:~# ".into(),
+            hang: false,
+            cont: false,
+            calls: 0,
+            httpd: true,
+        }
+    }
+    fn start(&self) {
+        match self.mode.as_str() {
+            "login" => rx(b"\r\nOpenWrt login: "),
+            "password" => rx(b"Password: "),
+            "bootloader" => rx(b"\r\n=> "),
+            "ready" => rx(b"\r\nready>"),
+            "silent" => {}
+            "busy" => {
+                std::thread::spawn(|| {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        rx(b"tick\r\n");
+                    }
+                });
+            }
+            "panic" => rx(format!("Kernel panic - not syncing: test\r\n{}", self.prompt).as_bytes()),
+            _ => rx(format!("\r\nBusyBox v1.36.1\r\n{}", self.prompt).as_bytes()),
+        }
+    }
+    /// 返回 false 表示模拟进程立即退出。
+    fn input(&mut self, data: &[u8], ack: &mut dyn FnMut()) -> bool {
+        let mut acked = false;
+        for &b in data {
+            if b == 3 {
+                self.hang = false;
+                self.cont = false;
+                self.line.clear();
+                // 静默和持续输出的设备不响应中断
+                if !matches!(self.mode.as_str(), "silent" | "busy") {
+                    rx(format!("^C\r\n{}", self.prompt).as_bytes());
+                }
+                continue;
+            }
+            if self.hang {
+                continue;
+            }
+            if b != b'\r' && b != b'\n' {
+                self.line.push(b);
+                continue;
+            }
+            let line = String::from_utf8_lossy(&std::mem::take(&mut self.line)).into_owned();
+            if line.contains("drop") {
+                return false;
+            }
+            if self.mode != "noecho" && !matches!(self.mode.as_str(), "silent" | "busy") {
+                rx(format!("{line}\r\n").as_bytes());
+            }
+            if line.contains("die") {
+                ack();
+                return false;
+            }
+            if !acked {
+                // 推迟确认，模拟写入已提交但确认未到
+                if line.contains("slowack") {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                ack();
+                acked = true;
+            }
+            self.exec(&line);
+        }
+        if !acked {
+            ack()
+        }
+        true
+    }
+    fn exec(&mut self, line: &str) {
+        match self.mode.as_str() {
+            "login" => return rx(b"\r\nOpenWrt login: "),
+            "password" => return rx(b"Password: "),
+            "bootloader" => return rx(b"=> "),
+            "ready" => return rx(b"ready>"),
+            "silent" | "busy" => return,
+            _ => {}
+        }
+        if self.cont {
+            if line.contains('\'') {
+                self.cont = false;
+                rx(self.prompt.as_bytes())
+            } else {
+                rx(b"> ")
+            }
+            return;
+        }
+        let (mut cmd, mut marker) = match line.find("; printf '\\n__CF_") {
+            Some(i) => {
+                let rest = &line[i + "; printf '\\n".len()..];
+                (&line[..i], rest.split('=').next().map(str::to_owned))
+            }
+            None => (line, None),
+        };
+        if let Some(i) = cmd.find(" #") {
+            cmd = &cmd[..i];
+            marker = None;
+        }
+        if cmd.matches('\'').count() % 2 == 1 {
+            self.cont = true;
+            return rx(b"> ");
+        }
+        self.calls += 1;
+        let words: Vec<&str> = cmd.split_whitespace().collect();
+        let arg = |i: usize| words.get(i).copied().unwrap_or("");
+        let num = |i: usize| arg(i).parse::<u64>().unwrap_or(0);
+        let mut out = String::new();
+        let mut code = 0;
+        let mut delay = 0;
+        match arg(0) {
+            "" => return rx(self.prompt.as_bytes()),
+            "true" | "bg" => {}
+            "false" => code = 1,
+            "echo" => out = format!("{}\r\n", words[1..].join(" ")),
+            "printf" => out = arg(1).into(),
+            "cd" => self.prompt = format!("root@dev:{}# ", arg(1)),
+            "big" => {
+                for i in 0..num(1) {
+                    out.push_str(&format!("line {i:05}\r\n"))
+                }
+            }
+            "slow" => {
+                delay = num(1);
+                out = format!("{}\r\n", words[2..].join(" "));
+            }
+            "hang" => {
+                self.hang = true;
+                return rx(b"hanging\r\n");
+            }
+            "oops" => out = "before\r\nInternal error: Oops: 17\r\nafter\r\n".into(),
+            "noisy" => out = "a\r\n[   12.345] usb 1-1: new device\r\nb\r\n[   12.400] eth0: link up\r\n".into(),
+            "two" => {
+                // two <首段字节> <间隔毫秒> <次段字节> <次段开头文本>
+                let first = "a".repeat(num(1) as usize);
+                rx(format!("{first}\r\n").as_bytes());
+                let second = format!("{}\r\n{}\r\n", arg(4), "b".repeat(num(3) as usize));
+                let tail = marker.as_ref().map(|m| format!("\r\n{m}=0\r\n")).unwrap_or_default();
+                return later(num(2), format!("{second}{tail}{}", self.prompt));
+            }
+            "reboot" => {
+                let prompt = self.prompt.clone();
+                let tail = marker.as_ref().map(|m| format!("\r\n{m}=0\r\n")).unwrap_or_default();
+                rx(format!("{tail}{prompt}").as_bytes());
+                later(300, "\r\nU-Boot 2020.01\r\n".into());
+                later(600, "Starting kernel ...\r\n\r\nOpenWrt login: ".into());
+                return;
+            }
+            "cat" if arg(1) == "/proc/version" => out = "Linux version 5.4.213 (test)\r\n".into(),
+            "cat" if arg(1) == "/proc/uptime" => out = format!("{}.50 20.25\r\n", self.calls),
+            "cat" if arg(1) == "/proc/meminfo" => {
+                let avail = if self.httpd { 51200 } else { 40960 };
+                out = format!("MemTotal:  249856 kB\r\nMemFree:  {} kB\r\nMemAvailable:  {avail} kB\r\n", 1000 + self.calls)
+            }
+            "ps" => {
+                out = format!("  PID USER       VSZ STAT COMMAND\r\n    1 root      1234 S    /sbin/procd\r\n  {} root       900 S    sh\r\n", 100 + self.calls);
+                if self.httpd {
+                    out.push_str("  300 root      2000 S    httpd -f\r\n")
+                }
+            }
+            "killall" => self.httpd = false,
+            "lock" => {
+                // 输出后进入登录状态，不再回到提示符
+                self.mode = "login".into();
+                let tail = marker.map(|m| format!("\r\n{m}=0\r\n")).unwrap_or_default();
+                return rx(format!("bye\r\n{tail}\r\nOpenWrt login: ").as_bytes());
+            }
+            "uci" => out = "network.lan.proto='static'\r\nnetwork.wan.key='s3cr3t-v4lue'\r\n".into(),
+            "huge" => out = format!("{}\r\n", "z".repeat(num(1) as usize)),
+            "boom" => {
+                code = 2;
+                out = "boom failed\r\n".into()
+            }
+            other => {
+                out = format!("sh: {other}: not found\r\n");
+                code = 127
+            }
+        }
+        let tail = marker.map(|m| format!("\r\n{m}={code}\r\n")).unwrap_or_default();
+        let text = format!("{out}{tail}{}", self.prompt);
+        if delay > 0 {
+            later(delay, text)
+        } else {
+            rx(text.as_bytes())
+        }
+    }
+}
 fn worker(root: &Path, name: &str, failure: &str) {
+    if let Some(mode) = failure.strip_prefix("shell") {
+        return shell(root, name, mode.trim_start_matches(':'));
+    }
+    worker_plain(root, name, failure)
+}
+fn handshake(root: &Path, name: &str) {
+    event(root, "exec");
+    assert_eq!(
+        name,
+        format!(".\\com-forward-worker-{}.exe", "01".repeat(32))
+    );
+    let mut hello = b"CFW\0\n\r\x1a\xff\0\x01".to_vec();
+    hello.extend([1; 32]);
+    stdout().write_all(&hello).unwrap();
+    stdout().flush().unwrap();
+}
+fn shell(root: &Path, name: &str, mode: &str) {
+    handshake(root, name);
+    let mut sh = Shell::new(mode);
+    loop {
+        let mut size = [0; 4];
+        if stdin().read_exact(&mut size).is_err() {
+            return;
+        }
+        let mut frame = vec![0; u32::from_be_bytes(size) as usize];
+        stdin().read_exact(&mut frame).unwrap();
+        let id = u32::from_be_bytes(frame[1..5].try_into().unwrap());
+        match frame[0] {
+            1 => {
+                send(0x81, id, b"\0\x01\0\x04COM4\0\0");
+                return;
+            }
+            2 => {
+                send(0x82, id, &[]);
+                sh.start();
+            }
+            3 => {
+                event(root, "write");
+                let data = frame[5..].to_vec();
+                fs::write(root.join("last_write"), &data).unwrap();
+                let mut ack = vec![0; 8];
+                ack.extend((data.len() as u32).to_be_bytes());
+                if !sh.input(&data, &mut || send(0x83, id, &ack)) {
+                    return;
+                }
+            }
+            4 => {
+                send(0x84, id, &[]);
+                return;
+            }
+            5 => send(0x85, id, &[]),
+            _ => exit(2),
+        }
+    }
+}
+fn worker_plain(root: &Path, name: &str, failure: &str) {
     event(root, "exec");
     assert_eq!(
         name,

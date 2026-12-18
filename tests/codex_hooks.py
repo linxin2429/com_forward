@@ -1,4 +1,4 @@
-# 通过 Codex app-server 列出 hooks，确认插件的会话启动钩子已被识别且插件根目录已替换。
+# 通过 Codex app-server 列出 hooks 和 skills，确认插件的会话启动钩子已被识别且插件根目录已替换，附带的 skill 已加载。
 # 用法：python3 -I tests/codex_hooks.py <插件安装目录>，需设置独立的 CODEX_HOME。
 import json
 import os
@@ -26,8 +26,15 @@ def main():
         proc.stdin.write(json.dumps({"method": "initialized"}) + "\n")
         proc.stdin.flush()
         listed = request(2, "hooks/list", {"cwds": [cwd]})
+        skills = request(3, "skills/list", {"cwds": [cwd]})
     finally:
         proc.terminate()
+    # 插件清单的 skills 字段生效时，Codex 以插件名为前缀列出附带的 skill
+    found = [s for s in skills["result"]["data"][0]["skills"]
+             if s.get("pluginId") == "com-forward@com-forward"]
+    path = os.path.join(root, "skills/serial-automation/SKILL.md")
+    if [(s["name"], s["path"]) for s in found] != [("com-forward:serial-automation", path)]:
+        raise SystemExit(f"Codex 插件 skill 不符 {found}")
     entry = listed["result"]["data"][0]
     if entry["errors"]:
         raise SystemExit(f"Codex 读取 hooks 出错 {entry['errors']}")
