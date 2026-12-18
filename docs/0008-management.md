@@ -9,7 +9,7 @@
 | 位置 | 内容与权限 |
 | --- | --- |
 | `~/.local/bin/com-forward`、`~/.local/bin/com-forward-askpass` | 指向当前发布目录内同一可执行程序的链接，由 argv[0] 分派 |
-| `$XDG_DATA_HOME/com-forward/releases/<version>/` | `com-forward`、`workers/linux-x64/com-forward-worker`、`workers/windows-x64/com-forward-worker.exe`、`manifest.json`。本机程序 0700，Worker 作为上传文件保存 |
+| `$XDG_DATA_HOME/com-forward/releases/<version>/` | `com-forward`、`workers/linux-x64/com-forward-worker`、`workers/windows-x64/com-forward-worker.exe`、`manifest.json`。本机程序 0700，Worker 作为上传文件保存。安装成功后只保留当前版本 |
 | `$XDG_DATA_HOME/com-forward/current` | 原子切换到已验证的版本目录，服务运行期间固定解析后的发布目录 |
 | `$XDG_CONFIG_HOME/com-forward/` | `hosts.json`、`known_hosts`、`token`、`config.lock`、`install.lock`，可选的 `service.json`、`bindings.json`、`devices.json`，均 0600；`profiles/<name>.json` 目录 0700、文件 0600 |
 | `$XDG_CONFIG_HOME/systemd/user/com-forward.service` | 安装时生成的用户 unit，ExecStart 使用绝对程序路径并正确转义 |
@@ -40,7 +40,8 @@ CLI 发送管理令牌前，通过用户 systemd 取得服务 MainPID，将 `/pr
 2. 在目标文件系统暂存发布目录和 unit，校验后改名。首次安装生成入口链接。升级前停止旧服务，说明升级会结束现有会话。原子切换 current 和 unit，执行 `systemctl --user daemon-reload`、`systemctl --user enable --now com-forward.service`。同版本同内容重装不重置凭据。同名目标仅更新本安装所管理的内容。
 3. unit 使用 `Type=simple`、`ExecStart=<绝对路径> serve`、`UMask=0077`、`Restart=on-failure`、`RestartSec=3s`、`KillMode=mixed`、`TimeoutStopSec=70s`、`WantedBy=default.target`。登录自启，不启用 linger。SIGTERM 由服务先执行 [停机次序](0002-architecture.md)，超时后 systemd 清理整个控制组。
 4. 以管理 status 验证运行版本和地址后才报告成功，打印 MCP URL、Token 文件路径和客户端插件安装提示，禁止打印 Token。失败返回阶段、systemd 诊断位置和当前生效版本。升级失败时恢复安装前的入口、unit 和启停状态，恢复失败也明确列出。已结束会话不能恢复。
-5. `restart` 和 `stop` 调用对应用户 unit 命令并检查最终状态。restart 再做 status 检查。`uninstall` disable --now、删除本安装的 unit、入口及受管发布文件、daemon-reload。保留登记、凭据、Token、信任、日志和远端 Worker，列出保留位置。需清除主机凭据时在卸载前执行 host remove。
+   status 验证通过后删除 `releases/` 下当前版本以外、名称为 `主.次.修订` 的目录，非自动模式列出已删除的版本。只删除清单中的发布文件和随后变空的目录，暂存目录和其他名称不动。目录含未知文件或删除失败时保留该目录，在 stderr 报告路径和原因，安装结果仍为成功，下次安装重试。远端旧 Worker 由服务部署时清理，见 [0007 §4](0007-ssh.md)。
+5. `restart` 和 `stop` 调用对应用户 unit 命令并检查最终状态。restart 再做 status 检查。`uninstall` disable --now、删除本安装的 unit、入口及受管发布文件、daemon-reload。保留登记、凭据、Token、信任、日志和远端当前版本的 Worker，列出保留位置。需清除主机凭据时在卸载前执行 host remove。
 
 ### 插件自动安装与升级
 
@@ -54,7 +55,7 @@ CLI 发送管理令牌前，通过用户 systemd 取得服务 MainPID，将 `/pr
 | 已安装版本较旧，服务运行且有打开的会话 | 不升级，输出会话数和关闭会话后重开客户端的提示 |
 | 已安装版本较旧，服务未运行或没有打开的会话 | 升级，输出原版本和新版本 |
 
-版本按 `主.次.修订` 三段数字比较，无法识别时报错。输出会进入客户端会话上下文，所以只给结果和下一步。检查会话数和停止服务之间仍有短暂窗口，期间新打开的会话会随升级结束。每次升级保留旧的发布目录，卸载时一并删除。
+版本按 `主.次.修订` 三段数字比较，无法识别时报错。输出会进入客户端会话上下文，所以只给结果和下一步。检查会话数和停止服务之间仍有短暂窗口，期间新打开的会话会随升级结束。
 
 钩子脚本 `plugin/hooks/session-start.sh` 在非 Linux x64 或插件目录不含 `service/` 时直接退出，后者对应仓库内的开发市场。客户端未传递 XDG_RUNTIME_DIR 时使用 `/run/user/<uid>`。Claude Code 和 Codex 替换插件根目录的变量分别为 `${CLAUDE_PLUGIN_ROOT}` 和 `${PLUGIN_ROOT}`，两份钩子配置为 `hooks/claude.json` 和 `hooks/codex.json`，由各自清单的 `hooks` 字段声明。插件目录不使用默认的 `hooks/hooks.json`，避免被另一客户端加载。Codex 按插件内容指纹记录钩子信任，插件每次更新后需用户重新确认。
 
@@ -78,22 +79,23 @@ claude plugin uninstall com-forward@com-forward --scope user
 | 命令 | 行为 |
 | --- | --- |
 | `host add <alias> --address <addr> --user <user> --platform <platform> --auth <mode> [--port <n>] [--identity-file <path>]` | 只新增，重复别名拒绝。验证、连接检查、提交登记 |
-| `host list` | 离线读快照，输出别名、平台、地址、端口、用户和认证方式，隐藏引用和密码 |
+| `host list` | 离线读快照，输出带表头的对齐表格：别名、平台、地址、端口、用户和认证方式，隐藏引用和密码。没有登记时 stdout 为空，stderr 提示 host add |
 | `host remove <alias>` | 删除登记及其独占的 Secret Service 条目，保留 known_hosts 和用户密钥文件 |
 | `status`、`list`、`open`、`read`、`write`、`expect`、`close` | 工具命令，与同名 MCP 工具相同，经本机 `/mcp` 调用。参数由工具定义生成（`--kebab-case`，`--json` 原样传参），stdout 为结果或 Error JSON，退出码按工具定义，见 [0013 §11](0013-device-automation.md)。调用前确认监听者是本用户的服务，服务版本与 CLI 不一致时退出码 7 |
-| `session close <session_id>` | 访问下述管理接口强制关闭，与普通 `close` 不同 |
+| `session list` | 经管理接口 `GET /admin/v1/sessions` 读取会话，输出带表头的对齐表格：会话 ID、主机、端口、状态、profile、打开时间、最近调用，备注列汇总关闭原因、待续等的 call_id、控制台附着数与接管。不接触设备、不续期。没有会话时 stdout 为空，stderr 给出提示 |
+| `session close <session_id>` | 访问下述管理接口强制关闭，与普通 `close` 不同：不等待进行中的操作，不受控制台附着或接管限制 |
 | `console [<session_id>] [--host <alias> --port <port> [串口参数]] [--read-only] [--from tail\|base\|end] [--show-tx] [--enter cr\|lf\|crlf] [--escape ^X] [--listen 127.0.0.1:<port>]` | 人工控制台，经 `console.sock` 附着到会话，实时显示收发并转发键盘输入，见 [0014](0014-console.md)。退出码 0 为用户断开，1 为连接或附着失败，2 为需要指定会话，3 为会话结束 |
-| `profile list`、`profile show <name>`、`profile check <file>` | 离线读取：列出内置与已登记 profile、digest 和端口绑定（失效的绑定标出），显示内容，校验文件但不登记 |
+| `profile list`、`profile show <name>`、`profile check <file>` | 离线读取：list 先输出 profile 表（名称、digest、说明），再输出端口绑定表（主机、端口、profile、状态，失效的绑定标出），均带表头；show 显示内容；check 校验文件但不登记 |
 | `profile add <file> [--replace]`、`profile remove <name>` | 在 config.lock 下校验并原子写入 `profiles/<name>.json`。同名已存在须加 --replace，不得与内置同名，至多 64 个。删除仍被绑定的 profile 时拒绝 |
-| `profile bind <host> <port> <name>`、`profile unbind <host> <port>` | 在 config.lock 下写 `bindings.json`，记录主机的目标标识。主机删除或改地址后绑定失效，需重新 bind。格式见 [0013 §6.2](0013-device-automation.md)。有绑定时 `profile list` 提示可迁移为设备清单 |
+| `profile bind <host> <port> <name>`、`profile unbind <host> <port>` | 在 config.lock 下写 `bindings.json`，记录主机的目标标识。主机删除或改地址后绑定失效，需重新 bind。unbind 在主机仍登记时按平台规范名精确匹配端口（Linux 区分大小写），主机已删除时不区分大小写。格式见 [0013 §6.2](0013-device-automation.md)。有绑定时 `profile list` 提示可迁移为设备清单 |
 | `device add <name> --host <alias> [匹配参数] [--profile <name>] [--description <text>] [串口参数]` | 登记设备，见下文“设备清单”。匹配参数为 `--usb-vid`、`--usb-pid`、`--usb-serial`、`--usb-interface`、`--by-id`、`--by-path`、`--location`、`--port`，串口参数为 `--baud-rate`、`--data-bits`、`--parity`、`--stop-bits`、`--log-mode`。匹配条件较弱时在 stderr 给出提示 |
 | `device edit <name> [同 add 的参数] [--unset <字段>]` | 给出任一匹配参数时整体替换匹配条件，其余参数逐项替换；`--unset` 清除 profile、description 或某个串口参数。同时重新记录主机的目标标识，用于主机改登记后恢复失效的设备 |
-| `device list`、`device show <name>`、`device remove <name>` | 离线读取或删除。list 输出名称、主机、匹配条件、profile、说明，失效的设备标出 |
+| `device list`、`device show <name>`、`device remove <name>` | 离线读取或删除。list 输出带表头的对齐表格：设备、主机、匹配条件、profile、状态（失效的设备标出）、说明；没有设备时 stdout 为空，stderr 给出提示。show 输出 JSON |
 | `device resolve <name>` | 经本机服务的 list 枚举主机端口，输出当前匹配到的端口及元数据；没有或有多个匹配时列出候选并以 1 退出。不在 CLI 里直连 SSH |
 | `device import-bindings` | 为每条端口绑定生成按端口名匹配的设备（名称为 `<host>-<端口名>`），沿用绑定的 profile 和目标标识，不删除原绑定；同名或已有同端口设备时跳过 |
 | `config show` | 离线读取 service.json，输出生效值及来源（service.json 或默认） |
 | `config set --log-quota-mib <n>` | 在 config.lock 下校验并原子写入 service.json，提示执行 restart 后生效 |
-| `serve` | 用户服务前台主进程，运行到停机信号，不再派生服务实例 |
+| `serve` | 用户服务前台主进程，由 systemd 调用，运行到停机信号，不再派生服务实例。不在帮助中列出 |
 
 别名匹配 `[A-Za-z0-9][A-Za-z0-9_-]{0,62}`。address 为 IPv4、无方括号的 IPv6 或合法 ASCII DNS 主机名，不接受协议、内嵌用户、端口或选项。端口 1～65535，默认 22。user 为非空用户名，拒绝控制字符和选项注入，带空格用户名作为一个值传递。platform 只取 linux-x64、windows-x64。管理命令成功退出 0，解析或用法错误 2，其他失败 1，诊断写 stderr；工具命令的退出码按工具定义。服务不可达直接报告并提供 unit 状态，不能自行启动第二个服务。
 

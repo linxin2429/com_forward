@@ -6,7 +6,7 @@ use com_forward_protocol::CALL_BUDGET;
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeSet,
-    io::{Read, Write},
+    io::{IsTerminal, Read, Write},
     net::{SocketAddr, TcpStream},
     time::Duration,
 };
@@ -43,6 +43,8 @@ struct Field {
     path: Vec<String>,
     kind: Kind,
     help: String,
+    /// schema 的 required 中列出（嵌套字段指在父对象中必填）
+    required: bool,
 }
 
 fn resolve<'a>(root: &'a Value, s: &'a Value) -> &'a Value {
@@ -124,19 +126,28 @@ fn scalar(types: &BTreeSet<&str>) -> Kind {
         _ => Kind::Json,
     }
 }
+/// 字段描述：取字段自身的 description，没有时取 anyOf、oneOf 分支中的第一个。
+fn description<'a>(root: &'a Value, s: &'a Value) -> Option<&'a str> {
+    s["description"].as_str().or_else(|| {
+        variants(root, s)
+            .into_iter()
+            .find_map(|v| v["description"].as_str())
+    })
+}
 /// 帮助文本：字段描述加取值约束，均取自 schema。
 fn help(root: &Value, s: &Value) -> String {
     let mut parts = vec![];
-    let mut description = s["description"].as_str();
+    let description = description(root, s);
     let mut values = vec![];
     let mut range = (None, None);
+    // 字符串取值不加引号，便于直接照抄到命令行
+    let text = |x: &Value| x.as_str().map_or_else(|| x.to_string(), str::to_owned);
     for v in variants(root, s) {
-        description = description.or(v["description"].as_str());
         if let Some(c) = v.get("const") {
-            values.push(c.to_string());
+            values.push(text(c));
         }
         if let Some(list) = v["enum"].as_array() {
-            values.extend(list.iter().filter(|x| !x.is_null()).map(|x| x.to_string()));
+            values.extend(list.iter().filter(|x| !x.is_null()).map(text));
         }
         range.0 = range.0.or(v["minimum"].as_u64());
         range.1 = range.1.or(v["maximum"].as_u64());
@@ -161,18 +172,21 @@ fn fields(root: &Value, s: &Value, prefix: &[String], out: &mut Vec<Field>) {
     let Some(props) = s["properties"].as_object() else {
         return;
     };
+    let required = s["required"].as_array();
     for (name, schema) in props {
         let mut path = prefix.to_vec();
         path.push(name.clone());
         let id = path.join("-").replace('_', "-");
         let set = types(root, schema);
         let help = help(root, schema);
+        let required = required.is_some_and(|r| r.contains(&json!(name)));
         if set.len() == 1 && set.contains("object") {
             out.push(Field {
                 id,
                 path: path.clone(),
                 kind: Kind::Object,
                 help,
+                required,
             });
             for v in variants(root, schema) {
                 fields(root, v, &path, out);
@@ -213,6 +227,7 @@ fn fields(root: &Value, s: &Value, prefix: &[String], out: &mut Vec<Field>) {
             path,
             kind,
             help,
+            required,
         });
     }
 }
@@ -222,10 +237,45 @@ fn tool_fields(tool: &rmcp::model::Tool) -> Vec<Field> {
     fields(&root, &root, &[], &mut out);
     out
 }
+/// 顶层帮助列表中的摘要：工具描述的第一句。
+pub fn summary(tool: &str) -> String {
+    let t = http::tools().into_iter().find(|t| t.name == tool);
+    let d = t.and_then(|t| t.description).unwrap_or_default();
+    d.split('。').next().unwrap_or_default().to_owned()
+}
+/// 参数帮助：schema 的 required 标注加字段描述与取值约束。
+fn arg_help(f: &Field) -> String {
+    let mut parts = vec![];
+    if f.required {
+        parts.push(if f.path.len() == 1 {
+            "必填".to_owned()
+        } else {
+            let parent = f.path[..f.path.len() - 1].join("-").replace('_', "-");
+            format!("使用 --{parent} 时必填")
+        });
+    }
+    if !f.help.is_empty() {
+        parts.push(f.help.clone());
+    }
+    parts.join("。")
+}
+/// `--help` 尾部：工具定义中注册的示例，以及输出与退出码说明。
+fn after_help(def: &http::Def) -> String {
+    let mut out = String::from("示例（$SID 为 open 返回的 session_id）:\n");
+    for (note, cmd) in def.examples {
+        out.push_str(&format!("  # {note}\n  {cmd}\n"));
+    }
+    out.push_str(&format!(
+        "\n输出: stdout 为结果 JSON（终端中缩进显示），stderr 为摘要或错误。\n退出码: {}。",
+        exit_codes(&def.tool.name)
+    ));
+    out
+}
 fn arg(f: &Field) -> Arg {
     let a = Arg::new(f.id.clone())
         .long(f.id.clone())
-        .help(f.help.clone());
+        .value_name(f.id.to_uppercase().replace('-', "_"))
+        .help(arg_help(f));
     match &f.kind {
         Kind::Object => a.action(ArgAction::SetTrue),
         Kind::Bool => a
@@ -246,21 +296,29 @@ fn arg(f: &Field) -> Arg {
         }
     }
 }
-/// 七个工具的同名子命令，帮助文本取自工具定义。
+/// 七个工具的同名子命令，说明、参数帮助和示例都取自工具定义。
 pub fn commands() -> Vec<Command> {
-    http::tools()
+    http::definitions()
         .iter()
-        .map(|t| {
+        .map(|def| {
+            let t = &def.tool;
             let fields = tool_fields(t);
             let ids: Vec<String> = fields.iter().map(|f| f.id.clone()).collect();
             Command::new(t.name.to_string())
                 .about(t.description.as_deref().unwrap_or_default().to_owned())
-                .args(fields.iter().map(arg))
+                .after_help(after_help(def))
+                // 必填参数排在前面，--json 排在最后
+                .args(
+                    fields
+                        .iter()
+                        .map(|f| arg(f).display_order(usize::from(!f.required))),
+                )
                 .arg(
                     Arg::new("json")
                         .long("json")
                         .value_name("JSON")
-                        .help("原样传入的参数对象，`-` 从 stdin 读取，与逐项参数互斥")
+                        .help("原样传入整个参数对象（字段名为 snake_case），`-` 从 stdin 读取，与逐项参数互斥")
+                        .display_order(2)
                         .conflicts_with_all(ids),
                 )
         })
@@ -454,6 +512,18 @@ fn post(e: &Endpoint, id: u64, method: &str, params: Value) -> Result<Value, Str
     }
     Ok(message["result"].clone())
 }
+/// 帮助中的退出码说明，须与 success_code、error_code 一致。
+fn exit_codes(tool: &str) -> String {
+    let own = match tool {
+        "expect" => "；ok=false 时为 1，超时为 3（按结果中的 next 续等），会话关闭为 4",
+        "status" => "；带 --session-id 时任一项失败、跳过或不完整为 1",
+        _ => "",
+    };
+    format!(
+        "0 成功{own}。错误时 2 参数无效，4 会话不存在或已关闭，5 写入未确认（不要重发），\
+         6 其他工具错误（code 见 stdout），7 服务不可达或版本不一致"
+    )
+}
 /// 成功结果的退出码，按工具由结果字段推出（0013 §11.3）。
 fn success_code(tool: &str, v: &Value) -> i32 {
     match tool {
@@ -542,12 +612,55 @@ pub fn run(paths: anyhow::Result<Paths>, tool: &str, m: &ArgMatches) -> i32 {
         )),
     };
     if let Some(out) = &outcome.stdout {
-        println!("{out}");
+        // 管道和脚本中保持与 MCP 文本逐字节一致，终端中缩进显示
+        if std::io::stdout().is_terminal()
+            && let Ok(v) = serde_json::from_str::<Value>(out)
+            && let Ok(pretty) = serde_json::to_string_pretty(&v)
+        {
+            println!("{pretty}");
+        } else {
+            println!("{out}");
+        }
     }
-    if !outcome.stderr.is_empty() {
-        eprintln!("{}", outcome.stderr);
+    let stderr = hint(tool, &outcome);
+    if !stderr.is_empty() {
+        eprintln!("{stderr}");
     }
     outcome.code
+}
+/// INVALID_ARGUMENT 时在摘要后指出对应的命令行参数，如 `wait.until[0]` 对应 `--wait-until`。
+fn hint(tool: &str, outcome: &Outcome) -> String {
+    let field = outcome
+        .stdout
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v["code"] == "INVALID_ARGUMENT")
+        .and_then(|v| v["details"]["field"].as_str().map(str::to_owned));
+    let Some(field) = field else {
+        return outcome.stderr.clone();
+    };
+    let mut path = String::new();
+    let mut depth = 0;
+    for c in field.chars() {
+        match c {
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ if depth > 0 => {}
+            '.' | '_' => path.push('-'),
+            c => path.push(c),
+        }
+    }
+    let path = path.trim_matches('-');
+    if path.is_empty() {
+        return format!(
+            "{}。运行 com-forward {tool} --help 查看用法",
+            outcome.stderr
+        );
+    }
+    format!(
+        "{}：--{path}。运行 com-forward {tool} --help 查看用法",
+        outcome.stderr
+    )
 }
 
 #[cfg(test)]
@@ -749,6 +862,116 @@ mod tests {
             let m = matches("read", &["--json", bad]).unwrap();
             assert!(arguments("read", &m, &mut std::io::empty()).is_err());
         }
+    }
+
+    /// 按 shell 规则拆分示例命令行，只支持单引号。
+    fn words(line: &str) -> Vec<String> {
+        let (mut out, mut cur, mut quoted, mut has) = (vec![], String::new(), false, false);
+        for c in line.chars() {
+            match c {
+                '\'' => (quoted, has) = (!quoted, true),
+                ' ' if !quoted => {
+                    if has {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                    has = false;
+                }
+                c => (cur, has) = (cur + &c.to_string(), true),
+            }
+        }
+        assert!(!quoted, "{line}");
+        if has {
+            out.push(cur);
+        }
+        out
+    }
+
+    #[test]
+    fn examples_and_help_follow_definitions() {
+        let defs = http::definitions();
+        for def in &defs {
+            let name = def.tool.name.as_ref();
+            assert!(!def.examples.is_empty(), "{name} 缺少示例");
+            // 示例与实际参数一致，且组装出的 arguments 是对象
+            for (_, line) in def.examples {
+                let argv = words(line);
+                assert_eq!(argv[..2], ["com-forward", name], "{line}");
+                let m = matches(
+                    name,
+                    &argv[2..].iter().map(String::as_str).collect::<Vec<_>>(),
+                )
+                .unwrap_or_else(|e| panic!("{line}\n{e}"));
+                assert!(
+                    arguments(name, &m, &mut std::io::empty())
+                        .unwrap()
+                        .is_object()
+                );
+            }
+            let cmd = commands()
+                .into_iter()
+                .find(|c| c.get_name() == name)
+                .unwrap();
+            let help = cmd.get_after_help().unwrap().to_string();
+            assert!(help.contains(&super::exit_codes(name)), "{name}");
+            // schema 的 required 字段在帮助中标为必填，其余不标
+            let required: Vec<&str> = def
+                .tool
+                .input_schema
+                .get("required")
+                .and_then(|r| r.as_array())
+                .map(|r| r.iter().filter_map(|v| v.as_str()).collect())
+                .unwrap_or_default();
+            for a in cmd.get_arguments().filter(|a| a.get_id() != "json") {
+                let id = a.get_id().as_str().replace('-', "_");
+                let help = a.get_help().unwrap().to_string();
+                assert_eq!(
+                    help.starts_with("必填"),
+                    required.contains(&id.as_str()),
+                    "{name} {id}: {help}"
+                );
+            }
+            assert!(!summary(name).is_empty() && !summary(name).contains('。'));
+        }
+        let open = commands()
+            .into_iter()
+            .find(|c| c.get_name() == "open")
+            .unwrap();
+        // port 可由 device 代替，不是必填
+        let port = open.get_arguments().find(|a| a.get_id() == "port").unwrap();
+        assert_eq!(
+            port.get_help().unwrap().to_string(),
+            "串口名，如 COM4、/dev/ttyUSB0"
+        );
+    }
+
+    #[test]
+    fn invalid_argument_names_the_option() {
+        let outcome = |field: &str| Outcome {
+            stdout: Some(
+                json!({"code":"INVALID_ARGUMENT","message":"参数无效","details":{"field":field}})
+                    .to_string(),
+            ),
+            stderr: "INVALID_ARGUMENT：参数无效".into(),
+            code: 2,
+        };
+        for (field, flag) in [
+            ("session_id", "--session-id"),
+            ("wait.until[0]", "--wait-until"),
+            ("command[1]", "--command"),
+        ] {
+            assert_eq!(
+                hint("write", &outcome(field)),
+                format!(
+                    "INVALID_ARGUMENT：参数无效：{flag}。运行 com-forward write --help 查看用法"
+                )
+            );
+        }
+        let other = Outcome {
+            stdout: Some(json!({"code":"SESSION_NOT_FOUND","message":"会话不存在"}).to_string()),
+            stderr: "SESSION_NOT_FOUND：会话不存在".into(),
+            code: 4,
+        };
+        assert_eq!(hint("read", &other), other.stderr);
     }
 
     #[test]

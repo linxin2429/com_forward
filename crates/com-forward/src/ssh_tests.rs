@@ -89,7 +89,16 @@ exec /usr/bin/ssh -o GlobalKnownHostsFile=/dev/null "$@"
         .unwrap();
     fs::write(root.join("com-forward-worker"), "test").unwrap();
     let name = format!("com-forward-worker-{}", "0".repeat(64));
-    target.deploy(root, &name, deadline).await.unwrap();
+    // 真实 sftp 的 ls -1 输出能识别旧 Worker，rm 能删除，Windows 后缀的文件不属于本平台
+    let old = format!("com-forward-worker-{}", "f".repeat(64));
+    let other = format!("{old}.exe");
+    fs::write(remote.join(&old), "old").unwrap();
+    fs::write(remote.join(&other), "old").unwrap();
+    let stale = target.deploy(root, &name, deadline).await.unwrap();
+    assert_eq!(stale, std::slice::from_ref(&old));
+    target.prune(root, &name, &stale, deadline).await;
+    assert!(!remote.join(&old).exists());
+    assert!(remote.join(&other).exists());
     assert_eq!(fs::read_to_string(remote.join(&name)).unwrap(), "test");
     assert_eq!(remote.join(&name).metadata().unwrap().mode() & 0o777, 0o700);
     fs::remove_file(root.join("com-forward-worker")).unwrap();

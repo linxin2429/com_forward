@@ -50,27 +50,42 @@ struct Empty {}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Host {
+    /// 主机别名，省略时列出所有主机
     #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"))]
-    host: String,
+    host: Option<String>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Id {
+    /// open 返回的会话 ID
     #[schemars(regex(pattern = r"^s_[0-9a-f]{32}$"))]
     session_id: String,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Read {
+    /// open 返回的会话 ID
     #[schemars(regex(pattern = r"^s_[0-9a-f]{32}$"))]
     session_id: String,
+    /// 读取起点，默认共享读位置；续读传 next_cursor
     #[schemars(range(min = 0, max = 9007199254740991u64))]
     cursor: Option<u64>,
     #[serde(flatten)]
     wait: Wait,
 }
 
-fn tool<T: JsonSchema>(name: &'static str, desc: &'static str) -> Tool {
+/// 一个工具的完整定义：MCP 工具（名称、描述、参数 schema）加 CLI 命令示例。
+/// 示例只进入 `com-forward <工具> --help`，不进入 tools/list。
+pub struct Def {
+    pub tool: Tool,
+    /// (说明, 命令行)，命令行由测试逐条解析
+    pub examples: &'static [(&'static str, &'static str)],
+}
+fn tool<T: JsonSchema>(
+    name: &'static str,
+    desc: &'static str,
+    examples: &'static [(&'static str, &'static str)],
+) -> Def {
     let mut schema = schemars::schema_for!(T).to_value();
     schema["additionalProperties"] = json!(false);
     // 标题与结构体名对 Agent 无用，只占上下文
@@ -78,40 +93,119 @@ fn tool<T: JsonSchema>(name: &'static str, desc: &'static str) -> Tool {
         o.remove("title");
         o.remove("$schema");
     }
-    Tool::new(name, desc, schema.as_object().unwrap().clone())
+    let tool = Tool::new(name, desc, schema.as_object().unwrap().clone());
+    Def { tool, examples }
 }
 /// MCP 工具与 CLI 工具命令共用的定义，顺序即 CLI 帮助中的顺序。
-pub fn tools() -> Vec<Tool> {
+/// 描述的第一句用作 CLI 顶层帮助中的摘要。
+pub fn definitions() -> Vec<Def> {
     vec![
         tool::<Status>(
             "status",
             "串口服务与设备状态。不带 session_id 时列出服务、主机、profile 和会话，不接触设备。带 session_id 时独占会话，按设备配置执行固定的只读命令，返回版本、内存、进程、配置摘要，可打标签并与 previous 或标签对比；就绪检查可能发送回车，配置允许时超时项会发送中断。",
+            &[
+                ("总览，不接触设备", "com-forward status"),
+                (
+                    "采集设备状态并打标签",
+                    "com-forward status --session-id $SID --label before",
+                ),
+                (
+                    "再次采集并与标签对比",
+                    "com-forward status --session-id $SID --baseline before",
+                ),
+            ],
         ),
         tool::<Host>(
             "list",
-            "串口枚举：列出指定主机的串口，不打开设备。busy 只表示本服务占用，外部占用在打开时检查。profile 为端口绑定的设备配置。",
+            "串口枚举：列出主机的串口，省略 host 时列出所有主机，不打开设备。单台失败只在该项给出 error。busy 只表示本服务占用，外部占用在打开时检查。profile 为端口绑定的设备配置。",
+            &[
+                ("列出所有主机的串口", "com-forward list"),
+                ("只列出 lab 的串口", "com-forward list --host lab"),
+            ],
         ),
         tool::<Open>(
             "open",
             "串口打开：独占打开并开始持续接收。默认保存收发日志，敏感交互请从打开起选择 log_mode=off。返回共享会话 ID、本机日志路径和设备配置。",
+            &[
+                (
+                    "按默认 115200 8N1 打开",
+                    "com-forward open --host lab --port COM4",
+                ),
+                (
+                    "指定波特率，不保存日志",
+                    "com-forward open --host lab --port /dev/ttyUSB0 --baud-rate 9600 --log-mode off",
+                ),
+                (
+                    "按设备清单中的名称打开并说明用途",
+                    "com-forward open --device dut-a --purpose '复现 WAN 断线'",
+                ),
+            ],
         ),
         tool::<Read>(
             "read",
             "串口读取：读取原始字节并移动共享读位置，显式 cursor 回看也会移动。带 until 默认等 3 秒，否则立即读。未匹配时用相同条件和 next_cursor 续读，省略 until 可取回保留的提示符前缀。断开后仍可读取尾部。",
+            &[
+                ("立即读取未读数据", "com-forward read --session-id $SID"),
+                (
+                    "最多等 30 秒直到出现 login:",
+                    "com-forward read --session-id $SID --until 'login:' --timeout-ms 30000",
+                ),
+            ],
         ),
         tool::<Write>(
             "write",
             "串口写入：实际发送一次数据。wait 从写前接收尾匹配并移动共享读位置，skipped_bytes 表示跳过量。等待超时请继续读。WRITE_UNCERTAIN 会关闭通道，响应丢失或写入未确认时禁止自动重发。CONSOLE_CONTROL 表示用户正通过控制台操作，未发送。",
+            &[
+                (
+                    "发送 AT 并等待 OK",
+                    "com-forward write --session-id $SID --data AT --line-ending crlf --wait-until OK",
+                ),
+                (
+                    "发送 Ctrl-C",
+                    "com-forward write --session-id $SID --data 03 --encoding hex",
+                ),
+            ],
         ),
         tool::<Expect>(
             "expect",
             "串口设备上执行一条或多条命令，等到提示符或退出码，返回 ok、摘要、输出与下一步建议。独占会话，可能向设备发送回车确认就绪。",
+            &[
+                (
+                    "执行一条命令",
+                    "com-forward expect --session-id $SID --command 'uname -a'",
+                ),
+                (
+                    "按顺序执行多条，失败即停",
+                    "com-forward expect --session-id $SID --command 'cd /tmp' --command 'ls -l'",
+                ),
+                (
+                    "重启并等到登录提示",
+                    "com-forward expect --session-id $SID --command reboot --until 'login:' --timeout-ms 50000",
+                ),
+                (
+                    "重启时按键打断 U-Boot 倒数，等到 => 提示符",
+                    "com-forward expect --session-id $SID --command reboot --respond '{\"when\":\"Hit any key to stop autoboot\",\"send\":\" \"}' --until '=> ' --timeout-ms 50000",
+                ),
+                (
+                    "超时后按结果中的 call_id 续等",
+                    "com-forward expect --session-id $SID --continue $CALL_ID",
+                ),
+                (
+                    "发送中断并等提示符",
+                    "com-forward expect --session-id $SID --interrupt",
+                ),
+            ],
         ),
         tool::<Id>(
             "close",
             "串口关闭：释放共享会话，刷新已启用的日志。释放后所有客户端都无法再读缓冲区。操作冲突时返回 SESSION_BUSY，用户控制台附着或接管时返回 CONSOLE_CONTROL。",
+            &[("关闭会话", "com-forward close --session-id $SID")],
         ),
     ]
+}
+/// tools/list 返回的工具定义。
+pub fn tools() -> Vec<Tool> {
+    definitions().into_iter().map(|d| d.tool).collect()
 }
 /// 初始化时下发给客户端的用法说明，控制在 800 字以内。
 pub const INSTRUCTIONS: &str = "\
@@ -186,7 +280,10 @@ impl Api {
             "list" | "open" => tokio::select! {
                 _=r.stopping.cancelled()=>Err(stopping()),
                 result=timeout_at(deadline,async{
-                    if name=="list"{r.list(parse::<Host>(args)?.host,deadline).await}
+                    if name=="list"{match parse::<Host>(args)?.host{
+                        Some(host)=>r.list(host,deadline).await,
+                        None=>r.list_all(deadline).await,
+                    }}
                     else{r.open(parse(args)?,deadline,client).await}
                 })=>result.map_err(|_|Error::timeout("channel"))?
             },

@@ -35,6 +35,7 @@ pub enum Interrupt {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Expect {
+    /// open 返回的会话 ID
     #[schemars(regex(pattern = r"^s_[0-9a-f]{32}$"))]
     pub session_id: String,
     /// 一条命令或 1～16 条命令，按顺序执行，失败即停
@@ -56,6 +57,7 @@ pub struct Expect {
     pub interrupt: Option<Interrupt>,
     /// false 关闭退出码
     pub exit_code: Option<bool>,
+    /// 输出上限，默认 16384
     #[schemars(range(min = 4096, max = 262144))]
     pub max_output_bytes: Option<usize>,
     /// 临时提示符，通常不填

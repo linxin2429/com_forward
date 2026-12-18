@@ -60,12 +60,16 @@ pub struct Console {
     /// 打开端口时的波特率，默认 115200
     #[arg(long, requires = "host")]
     baud_rate: Option<u32>,
+    /// 打开端口时的数据位，默认 8
     #[arg(long, requires = "host")]
     data_bits: Option<u8>,
+    /// 打开端口时的校验位，默认 none
     #[arg(long, requires = "host")]
     parity: Option<Parity>,
+    /// 打开端口时的停止位，默认 1
     #[arg(long, requires = "host")]
     stop_bits: Option<u8>,
+    /// 打开端口时的空闲释放分钟数，默认 30；控制台附着期间不会空闲释放
     #[arg(long, requires = "host")]
     idle_timeout_min: Option<u32>,
     /// 日志模式；涉及口令时请用 off，否则键盘输入会写入日志

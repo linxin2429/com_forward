@@ -34,6 +34,7 @@ codex plugin add com-forward@com-forward
 - 未安装时安装并启动当前用户的 `com-forward.service`，入口为 `~/.local/bin/com-forward`。
 - 已安装的版本低于插件版本时，若服务没有打开的串口会话就自动升级，否则跳过并提示，关闭会话后重新打开客户端即可升级。
 - 版本相同或更高时不做改动，也不输出内容。
+- 安装或升级成功后删除本机旧版本的发布目录。服务连接远端主机部署 Worker 时，删除主目录中同平台的旧版本 Worker。多台机器的 com-forward 共用同一个远端账号时，对方空闲的旧版本 Worker 也会被删除，对方下次打开时自动重新上传。
 - 卸载服务前请先卸载插件，否则下次会话会重新安装。
 
 Codex 首次运行插件钩子前需要用户确认。启动 Codex 后按提示在 `/hooks` 中信任 com-forward 的会话启动钩子，然后重新打开会话。插件每次更新后 Codex 都会要求重新确认。Claude Code 无需确认。
@@ -114,7 +115,7 @@ com-forward host list
 | 工具 | 用法 |
 | --- | --- |
 | `status` | 不带参数时查看主机、设备配置（profile）和共享会话；带 `session_id` 时采集设备版本、内存、进程和配置，可打标签并与之前的快照对比 |
-| `list` | 列出主机上的串口及其绑定的 profile |
+| `list` | 列出主机上的串口及其绑定的 profile；不给 `host` 时列出所有已登记主机，单台主机失败只在该项给出错误 |
 | `open` | 按主机别名和端口名打开设备，返回 `session_id` 和日志路径 |
 | `expect` | 在设备 shell 上执行一条或多条命令，等到提示符或退出码，返回成功与否、摘要和输出。超时后用 `continue` 续等，卡住时 `interrupt` |
 | `read` | 读取已收到的原始数据，可用 `until` 等待，用 `next_cursor` 续读 |
@@ -165,7 +166,8 @@ com-forward profile list
 - `make build` 构建本机调试程序，可执行 `target/debug/com-forward --help` 查看命令。安装需要 `make package` 生成的完整目录。
 - `make check` 检查版本号一致，运行格式检查、Clippy 和工作区测试。默认测试使用模拟通道和 Linux 伪终端，无需真实串口。
 - `make marketplace` 在 `make package` 的基础上生成 `target/marketplace/`，内容与 `dist` 分支相同，可作为本地市场试装。
-- `com-forward status` 查看共享会话，`com-forward session close <session_id>` 强制关闭。`journalctl --user -u com-forward.service -n 100` 查看服务诊断。
+- `com-forward --help` 列出全部命令和常用流程，`com-forward help <命令> [子命令]` 查看参数说明和示例。
+- `com-forward session list` 以表格查看共享会话（脚本请用 `com-forward status` 的 JSON），`com-forward session close <session_id>` 强制关闭。`journalctl --user -u com-forward.service -n 100` 查看服务诊断。
 
 ### 发布新版本
 

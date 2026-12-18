@@ -10,7 +10,7 @@ description: 通过 com-forward 串口在嵌入式设备上执行命令、等待
 ## 基本流程
 
 1. `status` 不带参数：查看主机、登记的设备（`devices`）、profile 和已有会话。会话的 `purpose`、`opened_by`、`last_operation` 说明它属于谁、在做什么。
-2. 用户说的板子在 `devices` 里时，直接 `open {device, purpose}`，不要再按端口名猜；返回 DEVICE_NOT_FOUND 时先确认设备已连接，DEVICE_AMBIGUOUS 或 DEVICE_UNKNOWN 交给人修改登记，不要改用 host、port 绕过。没有登记时，先 `list {host}` 找端口（结果有 USB 序列号等信息），再 `open {host, port, purpose}`，purpose 写一句用途（如“复现 bug 12345：WAN 断线”）。端口绑定了 profile 时 open 自动使用；敏感交互从打开起传 `log_mode:"off"`。端口已有会话时 open 返回 PORT_BUSY，details 里有对方的用途；确认可以共用后传 `attach:true` 拿到同一会话。
+2. 用户说的板子在 `devices` 里时，直接 `open {device, purpose}`，不要再按端口名猜；返回 DEVICE_NOT_FOUND 时先确认设备已连接，DEVICE_AMBIGUOUS 或 DEVICE_UNKNOWN 交给人修改登记，不要改用 host、port 绕过。没有登记时，先 `list {host}` 找端口（不知道主机时 `list {}` 列出所有主机；结果有 USB 序列号等信息），再 `open {host, port, purpose}`，purpose 写一句用途（如“复现 bug 12345：WAN 断线”）。端口绑定了 profile 时 open 自动使用；敏感交互从打开起传 `log_mode:"off"`。端口已有会话时 open 返回 PORT_BUSY，details 里有对方的用途；确认可以共用后传 `attach:true` 拿到同一会话。
    - 不是自己打开的会话：不要 close，也不要用 read 或只等待的 expect 移动共享读位置。
 3. 执行命令用 `expect`，按 `ok` 和 `summary` 判断，不要自己解析输出里的提示符：
 

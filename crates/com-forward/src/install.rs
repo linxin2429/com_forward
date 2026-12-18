@@ -365,6 +365,51 @@ fn preflight(paths: &Paths) -> Result<Option<PathBuf>> {
     }
     Ok(old)
 }
+// 只删除已知发布文件和随后变空的目录。有未知文件时 remove_dir 失败，目录保留；中途失败可在下次重试。
+fn remove_release(dir: &Path) -> Result<()> {
+    for file in FILES {
+        match fs::remove_file(dir.join(file)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+    }
+    for name in ["workers/windows-x64", "workers/linux-x64", "workers", ""] {
+        let path = dir.join(name);
+        match fs::remove_dir(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(anyhow::Error::from(e).context(path.display().to_string()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+/// 删除当前版本以外的发布目录。只处理 `主.次.修订` 命名的目录，暂存目录和其他名称不动。
+/// 返回已删除的版本和无法删除的目录及原因。
+fn prune(paths: &Paths) -> Result<(Vec<String>, Vec<String>)> {
+    let releases = paths.data.join("releases");
+    config::check(&releases, true)?;
+    let mut names = vec![];
+    for item in fs::read_dir(&releases)? {
+        let name = item?.file_name();
+        if let Some(name) = name.to_str()
+            && name != VERSION
+            && release(name).is_ok()
+        {
+            names.push(name.to_owned())
+        }
+    }
+    names.sort_by_key(|name| release(name).unwrap());
+    let (mut removed, mut failed) = (vec![], vec![]);
+    for name in names {
+        let dir = releases.join(&name);
+        match config::check(&dir, true).and_then(|()| remove_release(&dir)) {
+            Ok(()) => removed.push(name),
+            Err(e) => failed.push(format!("{}：{e:#}", dir.display())),
+        }
+    }
+    Ok((removed, failed))
+}
 fn release(version: &str) -> Result<(u64, u64, u64)> {
     let mut parts = version.split('.').map(str::parse::<u64>);
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
@@ -487,6 +532,14 @@ pub fn install(paths: &Paths, auto: bool) -> Result<()> {
         }
         bail!("安装失败 {e:#}，已恢复入口。请检查 journalctl --user -u {UNIT}")
     }
+    // 新版本已通过运行检查，旧发布目录不再用于回滚。清理失败不影响已生效的安装，只报告。
+    let (removed, failed) = match prune(paths) {
+        Ok(result) => result,
+        Err(e) => (vec![], vec![format!("{e:#}")]),
+    };
+    for item in &failed {
+        eprintln!("未能删除旧版本 {item}");
+    }
     if auto {
         // 输出会进入客户端会话上下文，只说明结果和下一步。
         match previous {
@@ -498,6 +551,9 @@ pub fn install(paths: &Paths, auto: bool) -> Result<()> {
             ),
         }
         return Ok(());
+    }
+    if !removed.is_empty() {
+        println!("已删除旧版本 {}", removed.join("、"));
     }
     println!(
         "MCP http://{ADDRESS}/mcp\nToken 文件 {}\n客户端插件的安装方法见 README",
@@ -542,12 +598,7 @@ pub fn uninstall(paths: &Paths) -> Result<()> {
     }
     fs::remove_file(paths.data.join("current"))?;
     for dir in dirs {
-        for file in FILES {
-            fs::remove_file(dir.join(file))?;
-        }
-        for name in ["workers/windows-x64", "workers/linux-x64", "workers", ""] {
-            fs::remove_dir(dir.join(name))?;
-        }
+        remove_release(&dir)?;
     }
     println!(
         "已保留配置、信任和 Token {}，日志 {}，Secret Service 凭据和远端 Worker",
@@ -644,6 +695,48 @@ mod tests {
         assert!(auto_skip(&paths).is_err());
         fs::remove_file(&paths.unit).unwrap();
         assert_eq!(auto_skip(&paths).unwrap(), None);
+    }
+    #[test]
+    fn prune_old_releases() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = fixture(dir.path());
+        initialize(&paths).unwrap();
+        let releases = paths.data.join("releases");
+        let fill = |name: &str, files: &[&str]| {
+            for file in files {
+                let path = releases.join(name).join(file);
+                mkdir(path.parent().unwrap()).unwrap();
+                fs::write(path, b"x").unwrap();
+            }
+        };
+        for name in [VERSION, "0.0.1", "0.0.2", "0.0.10", ".tmpabc", "backup"] {
+            fill(name, &FILES);
+        }
+        // 0.0.2 含未知文件，0.0.3 为上次删除到一半的残留
+        fill("0.0.2", &["notes.txt"]);
+        fill("0.0.3", &["manifest.json"]);
+        config::directory(&releases.join("0.0.3/workers")).unwrap();
+        let (removed, failed) = prune(&paths).unwrap();
+        assert_eq!(removed, ["0.0.1", "0.0.3", "0.0.10"]);
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].contains("0.0.2"), "{failed:?}");
+        let mut left: Vec<_> = fs::read_dir(&releases)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let mut expected = vec![".tmpabc", "0.0.2", "backup", VERSION];
+        expected.sort();
+        assert_eq!(left, expected);
+        assert!(releases.join("0.0.2/notes.txt").exists());
+        assert!(verify_files(&releases.join(VERSION)));
+        // 再次执行只剩无法删除的目录
+        let (removed, failed) = prune(&paths).unwrap();
+        assert!(removed.is_empty());
+        assert_eq!(failed.len(), 1);
+    }
+    fn verify_files(dir: &Path) -> bool {
+        FILES.iter().all(|f| dir.join(f).is_file())
     }
     #[test]
     fn release_order_and_install_lock() {

@@ -97,8 +97,10 @@ async fn request(port: u16, method: &str, path: &str, headers: &str, body: &str)
     (code, body.into())
 }
 const AUTH: &str = "Authorization: Bearer test-only\r\n";
-/// 0013 定稿时七个工具定义的合计字节数（tools/list 中逐个序列化）。
-const TOOLS_0013: usize = 7029;
+/// 0015 需求开始前七个工具定义的合计字节数（tools/list 中逐个序列化），含 CLI 帮助补充的字段描述。
+const TOOLS_BASE: usize = 8528;
+/// 同一基线中 expect 与 status 的字节数，0013 要求不超过 3 KiB。
+const EXPECT_STATUS_BASE: usize = 3066;
 /// 已实现的 0015 需求数，每项新增不超过 1 KiB。
 const REQ_0015: usize = 5;
 async fn rpc(port: u16, method: &str, params: Value) -> Value {
@@ -158,9 +160,9 @@ async fn shared_http() {
         // M1'：expect 与 status 合计不超过 3 KiB（0013）；0015 每项需求新增的 schema 与描述不超过 1 KiB
         let size=|t:&Value|t.to_string().len();
         let new:usize=tools.iter().filter(|t|t["name"]=="expect"||t["name"]=="status").map(size).sum();
-        assert!(new<=3072+REQ_0015*1024,"expect+status {new} 字节");
+        assert!(new<=EXPECT_STATUS_BASE+REQ_0015*1024,"expect+status {new} 字节");
         let total:usize=tools.iter().map(size).sum();
-        assert!(total<=TOOLS_0013+REQ_0015*1024,"tools/list {total} 字节");
+        assert!(total<=TOOLS_BASE+REQ_0015*1024,"tools/list {total} 字节");
         let overview=call(port,"status",json!({})).await;
         assert_eq!(overview["version"],env!("CARGO_PKG_VERSION"));
         assert_eq!(overview["hosts"],json!([{"host":"dev","platform":"windows-x64"}]));
@@ -203,6 +205,57 @@ async fn shared_http() {
         assert_eq!(f.events("exit"),1);
         task.abort();
     }).await.unwrap()
+}
+
+#[tokio::test]
+async fn prune_remote_workers() {
+    timeout(Duration::from_secs(20), async {
+        let f = Fixture::new();
+        // 模拟 sftp 的远端主目录就是 Fixture 根目录
+        let root = f.dir.path();
+        // 参数重复到 64 个字符，Fixture 的当前摘要为 32 个字节 0x01
+        let old = |c: &str| format!("com-forward-worker-{}.exe", c.repeat(64 / c.len()));
+        let current = old("01");
+        let stale = [old("a"), old("b")];
+        let kept = [
+            format!("com-forward-worker-{}", "a".repeat(64)),
+            format!("{}.tmp-0123456789ab", old("c")),
+            old("A"),
+            "com-forward-worker-old.exe".to_string(),
+        ];
+        for name in stale.iter().chain(&kept) {
+            fs::write(root.join(name), "old").unwrap();
+        }
+        let close = |id: Value| f.api.dispatch("close", json!({"session_id":id}));
+        // 删除失败不影响打开，旧文件保留
+        f.fail("rm");
+        let opened = f.open("COM4").await.unwrap();
+        assert_eq!(f.events("rm"), 2);
+        assert!(stale.iter().all(|n| root.join(n).exists()));
+        close(opened["session_id"].clone()).await.unwrap();
+        // 同一代主连接已部署，不再列目录和删除；exec 失败后下次打开重新列出并重试
+        f.fail("exec");
+        assert_eq!(f.open("COM4").await.unwrap_err().details["stage"], "exec");
+        assert_eq!(f.events("ls"), 1);
+        f.fail("");
+        let opened = f.open("COM4").await.unwrap();
+        assert_eq!(f.events("ls"), 2);
+        assert_eq!(f.events("rm"), 4);
+        assert!(stale.iter().all(|n| !root.join(n).exists()));
+        assert!(kept.iter().all(|n| root.join(n).exists()));
+        assert!(root.join(&current).exists());
+        close(opened["session_id"].clone()).await.unwrap();
+        // 没有旧文件时不增加 sftp 调用
+        f.fail("exec");
+        f.open("COM4").await.unwrap_err();
+        f.fail("");
+        let opened = f.open("COM4").await.unwrap();
+        assert_eq!(f.events("ls"), 3);
+        assert_eq!(f.events("rm"), 4);
+        close(opened["session_id"].clone()).await.unwrap();
+    })
+    .await
+    .unwrap()
 }
 
 #[tokio::test]

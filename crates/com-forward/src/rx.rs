@@ -29,12 +29,16 @@ impl Encoding {
 #[derive(Deserialize, Default, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Wait {
+    /// 等待毫秒数，有 until 或在 write 中默认 3000，否则 0
     #[schemars(range(min = 0, max = CALL_BUDGET_MS))]
     pub timeout_ms: Option<u64>,
+    /// 等到任一模式出现，子串或 re: 正则
     #[schemars(length(min = 1, max = 32))]
     pub until: Option<Vec<String>>,
+    /// 最多返回字节数，默认 8192
     #[schemars(range(min = 1, max = 65536))]
     pub max_bytes: Option<usize>,
+    /// 返回数据与 until 的编码，默认 utf8
     pub encoding: Option<Encoding>,
 }
 struct Pattern {
