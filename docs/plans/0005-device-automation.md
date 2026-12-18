@@ -35,7 +35,7 @@
 - [x] 2 会话接入：共享写入路径（每步重新仲裁）、就绪检查、未读告警、命令列表与部分执行结果、call_id 续等与中断、数据丢失判定、取消结算、mark。E7～E10、E13、E15～E17 用模拟 shell 的假通道通过（真实时间，未用暂停时间），现有 S1～S9、L1～L4 不回退。
 - [x] 3 Profile：schema、内置 linux-sh、绑定（独立文件、目标标识、失效显示）、CLI 事务、现有工具增量字段。R1 通过。
 - [x] 4 status：总览（并入原 hosts、sessions 和服务状态，保持顶层 version）与设备状态采集（基线固定、编排、完整输出脱敏、解析、摘要、保存与索引提交顺序、对比、响应计量）。N0～N8 通过；N7 中“改名后、索引提交前被取消”未单独构造（索引在文件保存返回后同步提交，取消点只在保存期间），以索引提交失败代替验证标签与 previous 不变。
-- [x] 5 MCP 与文档：新增 expect、status，移除 serial_hosts、serial_sessions，其余工具去掉 `serial_` 前缀，instructions、M1'，同步 0003/0004/0008/0009/0010、README 和插件 skill。更新依赖旧工具名和 `session list` 的 `tests/marketplace.sh`、`tests/live.py`、`crates/com-forward/tests/plugin.rs`（`tests/mcp_probe.py` 只按名称排序输出，无需改动），`tests/codex_hooks.py` 增加 skill 检查。make check、make package 通过。
+- [x] 5 MCP 与文档：新增 expect、status，移除 serial_hosts、serial_sessions，其余工具去掉 `serial_` 前缀，instructions、M1'，同步 0003/0004/0008/0009/0010、README 和插件 skill。更新依赖旧工具名和 `session list` 的 `tests/marketplace.sh`、`tests/live.py`、`crates/com-forward/tests/plugin.rs`（`tests/mcp_probe.py` 只按名称排序输出，无需改动），`tests/codex_hooks.py` 增加 skill 检查。make check 通过；make package 在开发机上因缺少 MinGW 链接器停在 Windows Worker，Linux musl 服务和 Worker 构建通过，完整打包由 CI 验证。
 - [x] 5b CLI 工具命令：`src/call.rs` 生成与七个工具同名的顶层命令，移除原 `status` 和 `session list`；参数生成、arguments 组装、版本检查、HTTP 读超时、输出与按工具的退出码。C1～C4 通过，C4 的 50 秒实际超时为忽略测试，已手动运行一次。
 - [ ] 5c 发布验收：完整 `make check`、`make marketplace`，U1 在隔离环境验证旧版升级到新版、两方向读取 version。
 - [ ] 6 Agent 与实机：A1 在两个客户端中各跑 §1.3 的八个场景，A2 在 Claude Code、Codex 默认沙箱和无沙箱下各跑一次，按记录修正说明；实机执行 E1、E4、E5、E10、E12、N1。需明确授权的主机、端口和设备。
