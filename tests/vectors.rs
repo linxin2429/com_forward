@@ -1,4 +1,4 @@
-use com_forward_protocol::{Frame, Message::*, Settings};
+use com_forward_protocol::{Frame, Message::*, PortInfo, Settings, Usb};
 
 pub fn vectors() -> Vec<(Frame, Vec<u8>)> {
     let open = Settings {
@@ -28,6 +28,42 @@ pub fn vectors() -> Vec<(Frame, Vec<u8>)> {
                 data: vec![0, 255],
             },
             "0000000f9000000000000000000000000100ff",
+        ),
+        (
+            1,
+            // COM4，USB 0403:6001，序列号 A1，产品 FT232R，接口 0，by-id 链接 x，位置 1-2
+            Ports(vec![PortInfo {
+                usb: Some(Usb {
+                    vid: 0x0403,
+                    pid: 0x6001,
+                    serial: "A1".into(),
+                    manufacturer: String::new(),
+                    product: "FT232R".into(),
+                    interface: Some(0),
+                }),
+                by_id: vec!["x".into()],
+                location: "1-2".into(),
+                ..PortInfo::named("COM4", "USB")
+            }]),
+            concat!(
+                "00000030",
+                "81",
+                "00000001",
+                "0001",
+                "0004434f4d34",
+                "0003555342",
+                "01",
+                "0403",
+                "6001",
+                "00024131",
+                "0000",
+                "0006465432333252",
+                "00",
+                "01",
+                "000178",
+                "00",
+                "0003312d32"
+            ),
         ),
         (3, Ping, "000000050500000003"),
         (3, Pong, "000000058500000003"),

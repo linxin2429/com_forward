@@ -2,6 +2,7 @@ use crate::{
     Error, Result,
     channel::{read_frame, write_frame},
     config::{Host, Paths, Platform},
+    device::{self, Device},
     exec::{Observed, Waiting},
     log::{Logs, Mode, Sink},
     now, profile, random,
@@ -57,7 +58,7 @@ pub fn ring_capacity(s: &Settings) -> usize {
     let per_second = (s.baud as u64).div_ceil(frame_bits(s));
     (per_second.saturating_mul(RING_RETAIN_SECS) as usize).clamp(RING_MIN, RING_MAX)
 }
-#[derive(Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Parity {
     #[default]
@@ -69,9 +70,12 @@ pub enum Parity {
 #[serde(deny_unknown_fields)]
 pub struct Open {
     #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"))]
-    pub host: String,
+    pub host: Option<String>,
     #[schemars(length(min = 1, max = 255))]
-    pub port: String,
+    pub port: Option<String>,
+    /// 设备清单中的设备名，与 host、port 互斥
+    #[schemars(regex(pattern = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"))]
+    pub device: Option<String>,
     #[schemars(range(min = 1, max = 4294967295u64))]
     pub baud_rate: Option<u32>,
     #[schemars(range(min = 5, max = 8))]
@@ -325,10 +329,20 @@ impl Registry {
                     .with(json!({"stage":"config","cause":e.to_string()}))
             })
     }
-    pub async fn list(&self, name: String, deadline: Instant) -> Result<Value> {
-        let host = self.host(&name).await?;
-        let bindings = self.bindings().await?;
-        let mut channel = self.pool.open(&name, &host, deadline).await?;
+    /// 读取设备清单，格式错误时按配置错误返回。
+    pub async fn devices(&self) -> Result<Vec<Device>> {
+        let paths = self.paths.clone();
+        tokio::task::spawn_blocking(move || device::load(&paths))
+            .await
+            .map_err(|_| Error::stage("INTERNAL_ERROR", "config", "设备清单读取任务中断"))?
+            .map_err(|e| {
+                Error::stage("CONFIG_FAILED", "config", "无法读取或校验 devices.json")
+                    .with(json!({"stage":"config","cause":format!("{e:#}")}))
+            })
+    }
+    /// 在主机上枚举端口，每项为带元数据的 list 结果项（不含 busy、profile、device）。
+    async fn ports(&self, name: &str, host: &Host, deadline: Instant) -> Result<Vec<Value>> {
+        let mut channel = self.pool.open(name, host, deadline).await?;
         let (_, Message::Ports(ports)) = first(&mut channel, Message::List, "", deadline).await?
         else {
             return Err(protocol());
@@ -337,23 +351,133 @@ impl Registry {
         let mut result = std::collections::BTreeMap::new();
         for p in ports {
             let port = host.platform.port(&p.port).map_err(|_| protocol())?;
+            let description = (!p.description.is_empty()).then_some(p.description);
+            let mut item = json!({"port":port,"description":description});
+            if let Some(u) = p.usb {
+                let mut usb = json!({"vid":format!("{:04x}",u.vid),"pid":format!("{:04x}",u.pid)});
+                for (k, v) in [
+                    ("serial", u.serial),
+                    ("manufacturer", u.manufacturer),
+                    ("product", u.product),
+                ] {
+                    if !v.is_empty() {
+                        usb[k] = json!(v)
+                    }
+                }
+                if let Some(n) = u.interface {
+                    usb["interface"] = json!(n)
+                }
+                item["usb"] = usb
+            }
+            for (k, v) in [("by_id", p.by_id), ("by_path", p.by_path)] {
+                if !v.is_empty() {
+                    item[k] = json!(v)
+                }
+            }
+            if !p.location.is_empty() {
+                item["location"] = json!(p.location)
+            }
+            result.insert(port, item);
+        }
+        Ok(result.into_values().collect())
+    }
+    pub async fn list(&self, name: String, deadline: Instant) -> Result<Value> {
+        let host = self.host(&name).await?;
+        let bindings = self.bindings().await?;
+        let devices = self.live_devices(&name).await?;
+        let mut ports = self.ports(&name, &host, deadline).await?;
+        for item in &mut ports {
+            let port = item["port"].as_str().unwrap().to_owned();
             let busy = self
                 .index
                 .lock()
                 .unwrap()
                 .ports
                 .contains_key(&(name.clone(), port.clone()));
-            let description = (!p.description.is_empty()).then_some(p.description);
-            let mut item =
-                json!({"port":port,"description":description,"busy":busy,"profile":null});
-            match profile::bound(&bindings, &name, &host, &port) {
-                Some(Ok(p)) => item["profile"] = json!(p),
-                Some(Err(())) => item["binding_stale"] = json!(true),
-                None => {}
+            item["busy"] = json!(busy);
+            item["profile"] = Value::Null;
+            // 恰有一个设备匹配时端口属于该设备；多个设备匹配属于登记冲突，列出名字但不采用
+            let all: Vec<&Device> = devices.iter().filter(|d| d.matches(item)).collect();
+            let matched = match all[..] {
+                [d] => Some(d),
+                _ => None,
+            };
+            item["device"] = json!(matched.map(|d| &d.name));
+            if all.len() > 1 {
+                item["devices"] = json!(all.iter().map(|d| &d.name).collect::<Vec<_>>());
             }
-            result.insert(port.clone(), item);
+            // 同一端口同时有设备和绑定时以设备为准
+            match (
+                matched.and_then(|d| d.profile.clone()),
+                profile::bound(&bindings, &name, &host, &port),
+            ) {
+                (Some(p), _) | (None, Some(Ok(p))) => item["profile"] = json!(p),
+                (None, Some(Err(()))) => item["binding_stale"] = json!(true),
+                (None, None) => {}
+            }
         }
-        Ok(json!({"ports":result.into_values().collect::<Vec<_>>()}))
+        Ok(json!({"ports":ports}))
+    }
+    /// 该主机上仍有效（主机未删除、目标标识未变）的设备。
+    async fn live_devices(&self, name: &str) -> Result<Vec<Device>> {
+        let devices = self.devices().await?;
+        if devices.iter().all(|d| d.host != name) {
+            return Ok(vec![]);
+        }
+        let hosts = self.paths.hosts().await?;
+        Ok(devices
+            .into_iter()
+            .filter(|d| d.host == name && !d.stale(&hosts))
+            .collect())
+    }
+    /// 按设备清单解析主机与端口，不打开任何端口。
+    async fn resolve(&self, name: &str, deadline: Instant) -> Result<(Device, Host, String)> {
+        let unknown = |stale: bool| {
+            let mut e = Error::new(
+                "DEVICE_UNKNOWN",
+                if stale {
+                    "设备登记已失效：主机已删除或改登记到另一台机器，由人用 device edit 重新登记"
+                } else {
+                    "设备未登记：查看 status 的 devices，由人用 device add 登记"
+                },
+            )
+            .with(json!({"device":name}));
+            if stale {
+                e.details["stale"] = json!(true)
+            }
+            e
+        };
+        let d = self
+            .devices()
+            .await?
+            .into_iter()
+            .find(|d| d.name == name)
+            .ok_or_else(|| unknown(false))?;
+        let hosts = self.paths.hosts().await?;
+        if d.stale(&hosts) {
+            let mut e = unknown(true);
+            e.details["host"] = json!(d.host);
+            return Err(e);
+        }
+        let host = hosts[&d.host].clone();
+        let items = self.ports(&d.host, &host, deadline).await?;
+        let matched: Vec<&Value> = items.iter().filter(|i| d.matches(i)).collect();
+        match matched[..] {
+            [item] => {
+                let port = item["port"].as_str().unwrap().to_owned();
+                Ok((d, host, port))
+            }
+            [] => Err(Error::new(
+                "DEVICE_NOT_FOUND",
+                "主机上没有与设备匹配的端口：确认设备已连接，或对照 candidates 由人修改登记",
+            )
+            .with(json!({"device":name,"host":d.host,"match":d.matcher,"candidates":items}))),
+            _ => Err(Error::new(
+                "DEVICE_AMBIGUOUS",
+                "多个端口与设备匹配，未打开任何端口：由人在登记中加 USB 序列号、by_path 或 location 区分",
+            )
+            .with(json!({"device":name,"host":d.host,"match":d.matcher,"candidates":matched}))),
+        }
     }
     fn reserve(self: &Arc<Self>, key: Key) -> Result<Reservation> {
         let mut index = self.index.lock().unwrap();
@@ -398,53 +522,108 @@ impl Registry {
         deadline: Instant,
         by: Option<String>,
     ) -> Result<Value> {
-        let host = self.host(&args.host).await?;
-        let port = host.platform.port(&args.port)?;
+        // 显式参数先校验，出错时不枚举端口
         if args.purpose.as_deref().is_some_and(|p| !purpose_ok(p)) {
             return Err(Error::field("purpose"));
         }
-        let parity = args.parity.unwrap_or_default();
-        let settings = Settings {
-            port: port.clone(),
-            baud: args.baud_rate.unwrap_or(115200),
-            bits: args.data_bits.unwrap_or(8),
-            parity: match parity {
-                Parity::None => 0,
-                Parity::Odd => 1,
-                Parity::Even => 2,
-            },
-            stop: args.stop_bits.unwrap_or(1),
-        };
-        if settings.baud == 0 {
+        if args.baud_rate == Some(0) {
             return Err(Error::field("baud_rate"));
         }
-        if !(5..=8).contains(&settings.bits) {
+        if args.data_bits.is_some_and(|b| !(5..=8).contains(&b)) {
             return Err(Error::field("data_bits"));
         }
-        if !(1..=2).contains(&settings.stop)
-            || host.platform == Platform::Windows && settings.bits == 5 && settings.stop == 2
-        {
+        if args.stop_bits.is_some_and(|b| !(1..=2).contains(&b)) {
             return Err(Error::field("stop_bits"));
         }
         let idle = Duration::from_secs(args.idle_timeout_min.unwrap_or(30) as u64 * 60);
         if idle.is_zero() || Instant::now().checked_add(idle).is_none() {
             return Err(Error::field("idle_timeout_min"));
         }
-        // 附着到已有会话：串口参数、日志模式和 profile 以现有会话为准，用途追加到记录
-        if args.attach == Some(true)
-            && let Some(s) = self.existing(&args.host, &port)
-        {
+        let attach = |host: &str, port: &str, purpose: Option<String>, dev: Option<&Device>| {
+            // 附着到已有会话：串口参数、日志模式和 profile 以现有会话为准，用途追加到记录
+            let s = self.existing(host, port)?;
             let mut c = s.core.lock().unwrap();
-            c.owner.add(args.purpose);
+            c.owner.add(purpose);
             c.touch();
-            return Ok(
-                json!({"session_id":s.id,"log_path":s.path,"profile":s.profile,"attached":true}),
-            );
+            let mut v =
+                json!({"session_id":s.id,"log_path":s.path,"profile":s.profile,"attached":true});
+            if let Some(d) = dev {
+                v["device"] = json!(d.name);
+                v["host"] = json!(host);
+                v["port"] = json!(port);
+            }
+            Some(v)
+        };
+        let (host_name, host, port, dev) = match (args.device.as_deref(), &args.host, &args.port) {
+            (Some(name), None, None) => {
+                if !crate::config::alias(name) {
+                    return Err(Error::field("device"));
+                }
+                let (d, host, port) = self.resolve(name, deadline).await?;
+                (d.host.clone(), host, port, Some(d))
+            }
+            (Some(_), _, _) => {
+                let mut e = Error::field("device");
+                e.message = "device 与 host、port 互斥".into();
+                return Err(e);
+            }
+            (None, Some(h), Some(p)) => {
+                let host = self.host(h).await?;
+                let port = host.platform.port(p)?;
+                if args.attach == Some(true)
+                    && let Some(v) = attach(h, &port, args.purpose.clone(), None)
+                {
+                    return Ok(v);
+                }
+                // 该主机登记了设备时枚举一次，端口属于某个设备则按设备的默认参数和 profile 打开
+                let devices = self.live_devices(h).await?;
+                let dev = if devices.is_empty() {
+                    None
+                } else {
+                    let items = self.ports(h, &host, deadline).await?;
+                    let item = items.into_iter().find(|i| i["port"] == port.as_str());
+                    let mut found = devices
+                        .into_iter()
+                        .filter(|d| item.as_ref().is_some_and(|i| d.matches(i)));
+                    match (found.next(), found.next()) {
+                        (Some(d), None) => Some(d),
+                        _ => None,
+                    }
+                };
+                (h.clone(), host, port, dev)
+            }
+            (None, None, _) => return Err(Error::field("host")),
+            (None, Some(_), None) => return Err(Error::field("port")),
+        };
+        if args.device.is_some()
+            && args.attach == Some(true)
+            && let Some(v) = attach(&host_name, &port, args.purpose.clone(), dev.as_ref())
+        {
+            return Ok(v);
         }
-        // 未指定时取端口绑定；不存在或校验失败时不占用端口
-        let profile_name = match args.profile {
+        let defaults = dev.as_ref().map(|d| d.serial.clone()).unwrap_or_default();
+        let parity = args.parity.or(defaults.parity).unwrap_or_default();
+        let settings = Settings {
+            port: port.clone(),
+            baud: args.baud_rate.or(defaults.baud_rate).unwrap_or(115200),
+            bits: args.data_bits.or(defaults.data_bits).unwrap_or(8),
+            parity: match parity {
+                Parity::None => 0,
+                Parity::Odd => 1,
+                Parity::Even => 2,
+            },
+            stop: args.stop_bits.or(defaults.stop_bits).unwrap_or(1),
+        };
+        if host.platform == Platform::Windows && settings.bits == 5 && settings.stop == 2 {
+            return Err(Error::field("stop_bits"));
+        }
+        // 调用方给出的 profile 优先，其次是设备的 profile，最后是端口绑定；不存在或校验失败时不占用端口
+        let profile_name = match args
+            .profile
+            .or(dev.as_ref().and_then(|d| d.profile.clone()))
+        {
             Some(name) => Some(name),
-            None => match profile::bound(&self.bindings().await?, &args.host, &host, &port) {
+            None => match profile::bound(&self.bindings().await?, &host_name, &host, &port) {
                 Some(Ok(name)) => Some(name),
                 _ => None,
             },
@@ -452,12 +631,12 @@ impl Registry {
         if let Some(name) = &profile_name {
             profile::compiled(&self.paths, name).await?;
         }
-        let reservation = self.reserve((args.host.clone(), port.clone()))?;
+        let reservation = self.reserve((host_name.clone(), port.clone()))?;
         let id = reservation.id.clone();
-        let mut channel = self.pool.open(&args.host, &host, deadline).await?;
-        let mode = args.log_mode.unwrap_or_default();
+        let mut channel = self.pool.open(&host_name, &host, deadline).await?;
+        let mode = args.log_mode.or(defaults.log_mode).unwrap_or_default();
         let metadata = json!({
-            "host":args.host,"port":port,"session_id":id,"baud_rate":settings.baud,
+            "host":host_name,"port":port,"session_id":id,"baud_rate":settings.baud,
             "data_bits":settings.bits,"parity":parity,"stop_bits":settings.stop,"log_mode":mode
         });
         let log = self.logs.begin(metadata, mode).await?;
@@ -487,9 +666,11 @@ impl Registry {
         let (inputs, input_rx) = mpsc::channel(INPUT_QUEUE);
         let opened = now();
         let capacity = ring_capacity(&settings);
+        let device = dev.map(|d| d.name);
         let s = Arc::new(Session {
             id: id.clone(),
-            host: args.host,
+            host: host_name.clone(),
+            device: device.clone(),
             settings,
             opened: opened.clone(),
             path: path.clone(),
@@ -536,7 +717,13 @@ impl Registry {
                 .drive(channel, seq, rx, input_rx, reservation, log),
         );
         tokio::spawn(s.idle());
-        Ok(json!({"session_id":id,"log_path":path,"profile":profile_name}))
+        let mut v = json!({"session_id":id,"log_path":path,"profile":profile_name});
+        if let Some(d) = device {
+            v["device"] = json!(d);
+            v["host"] = json!(host_name);
+            v["port"] = json!(port);
+        }
+        Ok(v)
     }
     pub fn get(&self, id: &str) -> Result<Arc<Session>> {
         if !valid_id(id, "s_") {
@@ -557,13 +744,16 @@ impl Registry {
         args: Open,
         deadline: Instant,
     ) -> Result<(Arc<Session>, bool)> {
-        let host = self.host(&args.host).await?;
-        let port = host.platform.port(&args.port)?;
+        let name = args.host.clone().ok_or_else(|| Error::field("host"))?;
+        let host = self.host(&name).await?;
+        let port = host
+            .platform
+            .port(args.port.as_deref().ok_or_else(|| Error::field("port"))?)?;
         let existing = {
             let index = self.index.lock().unwrap();
             index
                 .ports
-                .get(&(args.host.clone(), port))
+                .get(&(name, port))
                 .and_then(|id| index.sessions.get(id))
                 .cloned()
         };
@@ -736,6 +926,8 @@ fn console_control(cause: &'static str, retry: Option<Duration>) -> Error {
 pub struct Session {
     pub id: String,
     pub host: String,
+    /// 打开时解析到的设备名
+    pub device: Option<String>,
     pub settings: Settings,
     opened: String,
     pub path: Option<std::path::PathBuf>,
@@ -803,6 +995,9 @@ impl Session {
             "log_path":self.path,"profile":self.profile
         });
         c.owner.fill(&mut v);
+        if let Some(d) = &self.device {
+            v["device"] = json!(d)
+        }
         if let Some(reason) = &c.reason {
             v["reason"] = json!(reason)
         }

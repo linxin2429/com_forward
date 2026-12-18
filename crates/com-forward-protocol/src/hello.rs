@@ -2,7 +2,8 @@ use crate::{WireError, WireResult};
 
 pub const HELLO_LEN: usize = 42;
 const MAGIC: [u8; 8] = *b"CFW\0\n\r\x1a\xff";
-pub const VERSION: u16 = 1;
+/// v2：Ports 每项增加 USB 元数据、链接名与位置。
+pub const VERSION: u16 = 2;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Hello(pub [u8; 32]);

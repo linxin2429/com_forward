@@ -4,6 +4,7 @@ mod cli;
 mod config;
 mod console;
 mod credentials;
+mod device;
 mod exec;
 mod expect;
 mod http;

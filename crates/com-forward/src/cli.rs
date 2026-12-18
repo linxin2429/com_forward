@@ -1,10 +1,11 @@
 use crate::{
     call,
     config::{Auth, Host, Paths, Platform},
-    credentials, http, install, profile, random, terminal, valid_id,
+    credentials, device, http, install, profile, random, terminal, valid_id,
 };
 use anyhow::{Context, Result, ensure};
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use serde_json::json;
 use std::{env, path::PathBuf};
 
 #[derive(Parser)]
@@ -34,6 +35,9 @@ enum Action {
     /// 设备配置（提示符、告警、状态命令）与端口绑定
     #[command(subcommand)]
     Profile(Profiles),
+    /// 设备清单：按 USB 序列号、链接名或位置给板子起名，open 用 device 打开
+    #[command(subcommand)]
+    Device(Devices),
     #[command(subcommand)]
     Session(Sessions),
     #[command(subcommand)]
@@ -65,6 +69,86 @@ enum Profiles {
     },
     /// 解除端口绑定
     Unbind { host: String, port: String },
+}
+#[derive(Subcommand)]
+enum Devices {
+    /// 列出已登记的设备
+    List,
+    /// 显示设备登记内容
+    Show { name: String },
+    /// 登记设备
+    Add(DeviceArgs),
+    /// 修改设备：给出任一匹配条件时整体替换匹配条件，其余参数逐项替换
+    Edit {
+        #[command(flatten)]
+        args: DeviceArgs,
+        /// 清除的字段，可重复
+        #[arg(long, value_enum)]
+        unset: Vec<Unset>,
+    },
+    /// 删除设备
+    Remove { name: String },
+    /// 经本机服务枚举主机端口，显示当前匹配到的端口，用于登记后检查
+    Resolve { name: String },
+    /// 为每条端口绑定生成按端口名匹配的设备，不删除原绑定
+    ImportBindings,
+}
+#[derive(Args)]
+struct DeviceArgs {
+    /// 设备名，规则同主机别名
+    name: String,
+    /// 主机别名（add 必填）
+    #[arg(long)]
+    host: Option<String>,
+    /// USB 厂商 ID，4 位十六进制
+    #[arg(long)]
+    usb_vid: Option<String>,
+    /// USB 产品 ID，4 位十六进制
+    #[arg(long)]
+    usb_pid: Option<String>,
+    /// USB 序列号
+    #[arg(long)]
+    usb_serial: Option<String>,
+    /// USB 接口号，多口芯片区分各口
+    #[arg(long)]
+    usb_interface: Option<u8>,
+    /// Linux /dev/serial/by-id 下的链接名
+    #[arg(long)]
+    by_id: Option<String>,
+    /// Linux /dev/serial/by-path 下的链接名，换 USB 插口后失效
+    #[arg(long)]
+    by_path: Option<String>,
+    /// USB 物理位置，如 1-1.3，换 USB 插口后失效
+    #[arg(long)]
+    location: Option<String>,
+    /// 端口名，最弱的匹配方式
+    #[arg(long)]
+    port: Option<String>,
+    #[arg(long)]
+    profile: Option<String>,
+    /// 给人和 Agent 看的说明，不超过 200 字符
+    #[arg(long)]
+    description: Option<String>,
+    #[arg(long)]
+    baud_rate: Option<u32>,
+    #[arg(long)]
+    data_bits: Option<u8>,
+    #[arg(long, value_parser = ["none", "odd", "even"])]
+    parity: Option<String>,
+    #[arg(long)]
+    stop_bits: Option<u8>,
+    #[arg(long, value_parser = ["text", "binary", "off"])]
+    log_mode: Option<String>,
+}
+#[derive(Clone, Copy, ValueEnum, PartialEq)]
+enum Unset {
+    Profile,
+    Description,
+    BaudRate,
+    DataBits,
+    Parity,
+    StopBits,
+    LogMode,
 }
 #[derive(Subcommand)]
 enum Settings {
@@ -200,6 +284,7 @@ pub fn run() -> Result<()> {
             }
         },
         Action::Profile(p) => profiles(&paths, p),
+        Action::Device(d) => devices(&paths, d),
         Action::Session(Sessions::Close { session_id }) => {
             ensure!(valid_id(&session_id, "s_"), "会话 ID 格式错误");
             let response = install::admin(&paths, &format!("sessions/{session_id}/close"))
@@ -213,6 +298,165 @@ pub fn run() -> Result<()> {
 fn command() -> clap::Command {
     Cli::command().subcommands(call::commands())
 }
+impl DeviceArgs {
+    /// 给出任一匹配参数时返回新的匹配条件。
+    fn matcher(&self) -> Option<device::Match> {
+        let usb = (self.usb_vid.is_some()
+            || self.usb_pid.is_some()
+            || self.usb_serial.is_some()
+            || self.usb_interface.is_some())
+        .then(|| device::UsbMatch {
+            vid: self.usb_vid.clone(),
+            pid: self.usb_pid.clone(),
+            serial: self.usb_serial.clone(),
+            interface: self.usb_interface,
+        });
+        let m = device::Match {
+            usb,
+            by_id: self.by_id.clone(),
+            by_path: self.by_path.clone(),
+            location: self.location.clone(),
+            port: self.port.clone(),
+        };
+        (m != device::Match::default()).then_some(m)
+    }
+    fn apply(&self, d: &mut device::Device) -> Result<()> {
+        if let Some(m) = self.matcher() {
+            d.matcher = m
+        }
+        if let Some(h) = &self.host {
+            d.host = h.clone()
+        }
+        if let Some(p) = &self.profile {
+            d.profile = Some(p.clone())
+        }
+        if let Some(t) = &self.description {
+            d.description = Some(t.clone())
+        }
+        let s = &mut d.serial;
+        s.baud_rate = self.baud_rate.or(s.baud_rate);
+        s.data_bits = self.data_bits.or(s.data_bits);
+        s.stop_bits = self.stop_bits.or(s.stop_bits);
+        if let Some(p) = &self.parity {
+            s.parity = Some(serde_json::from_value(json!(p))?)
+        }
+        if let Some(m) = &self.log_mode {
+            s.log_mode = Some(serde_json::from_value(json!(m))?)
+        }
+        Ok(())
+    }
+}
+fn registered((d, warnings): (device::Device, Vec<String>)) {
+    println!("已登记\t{}\t{}", d.name, d.host);
+    for w in warnings {
+        eprintln!("提示：{w}")
+    }
+}
+fn devices(paths: &Paths, action: Devices) -> Result<()> {
+    match action {
+        Devices::List => {
+            let hosts = paths.snapshot()?.hosts;
+            for d in device::load(paths)? {
+                let note = if d.stale(&hosts) {
+                    "\t失效，需用 device edit 重新登记"
+                } else {
+                    ""
+                };
+                println!(
+                    "{}\t{}\t{}\t{}\t{}{note}",
+                    d.name,
+                    d.host,
+                    serde_json::to_string(&d.matcher)?,
+                    d.profile.as_deref().unwrap_or("-"),
+                    d.description.as_deref().unwrap_or("")
+                );
+            }
+        }
+        Devices::Show { name } => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&device::get(paths, &name)?)?
+            )
+        }
+        Devices::Add(args) => {
+            let host = args.host.clone().context("登记设备须给出 --host")?;
+            let mut d = device::Device {
+                name: args.name.clone(),
+                host,
+                target: String::new(),
+                matcher: device::Match::default(),
+                profile: None,
+                serial: device::Serial::default(),
+                description: None,
+            };
+            args.apply(&mut d)?;
+            registered(device::add(paths, d)?)
+        }
+        Devices::Edit { args, unset } => registered(device::edit(paths, &args.name, |d| {
+            for u in unset {
+                match u {
+                    Unset::Profile => d.profile = None,
+                    Unset::Description => d.description = None,
+                    Unset::BaudRate => d.serial.baud_rate = None,
+                    Unset::DataBits => d.serial.data_bits = None,
+                    Unset::Parity => d.serial.parity = None,
+                    Unset::StopBits => d.serial.stop_bits = None,
+                    Unset::LogMode => d.serial.log_mode = None,
+                }
+            }
+            args.apply(d)
+        })?),
+        Devices::Remove { name } => {
+            device::remove(paths, &name)?;
+            println!("已删除\t{name}");
+        }
+        Devices::Resolve { name } => resolve(paths, &name)?,
+        Devices::ImportBindings => {
+            for line in device::import_bindings(paths)? {
+                println!("{line}")
+            }
+            println!(
+                "原绑定保留；按端口名匹配最弱，建议逐个用 device edit 改为 USB 序列号或 by_id"
+            );
+        }
+    }
+    Ok(())
+}
+/// 经本机服务的 list 枚举主机端口，打印匹配到的端口；不在 CLI 里直连 SSH。
+fn resolve(paths: &Paths, name: &str) -> Result<()> {
+    let d = device::get(paths, name)?;
+    ensure!(
+        !d.stale(&paths.snapshot()?.hosts),
+        "设备 {name} 的登记已失效：主机已删除或改登记到另一台机器，用 device edit 重新登记"
+    );
+    let out = call::invoke(&call::local(paths)?, "list", json!({"host":d.host}));
+    let text = out.stdout.unwrap_or_default();
+    ensure!(out.code == 0, "枚举失败：{text}{}", out.stderr);
+    let list: serde_json::Value = serde_json::from_str(&text)?;
+    let ports = list["ports"].as_array().cloned().unwrap_or_default();
+    let matched: Vec<_> = ports.iter().filter(|p| d.matches(p)).collect();
+    match matched[..] {
+        [one] => println!("{}", serde_json::to_string_pretty(one)?),
+        [] => {
+            for p in &ports {
+                eprintln!("{p}")
+            }
+            anyhow::bail!("{} 上没有与 {name} 匹配的端口，以上为候选端口", d.host)
+        }
+        _ => {
+            for p in &matched {
+                println!("{p}")
+            }
+            anyhow::bail!(
+                "多个端口与 {name} 匹配，open 会返回 DEVICE_AMBIGUOUS；加 USB 序列号、by_path 或 location 区分"
+            )
+        }
+    }
+    for w in d.warnings() {
+        eprintln!("提示：{w}")
+    }
+    Ok(())
+}
 fn profiles(paths: &Paths, action: Profiles) -> Result<()> {
     match action {
         Profiles::List => {
@@ -220,7 +464,8 @@ fn profiles(paths: &Paths, action: Profiles) -> Result<()> {
                 println!("{}\t{}\t{}", p.name, p.digest(), p.description);
             }
             let hosts = paths.snapshot()?.hosts;
-            for b in profile::bindings(paths)? {
+            let bindings = profile::bindings(paths)?;
+            for b in &bindings {
                 let stale = hosts
                     .get(&b.host)
                     .is_none_or(|h| h.target(&b.host) != b.target);
@@ -230,6 +475,11 @@ fn profiles(paths: &Paths, action: Profiles) -> Result<()> {
                     ""
                 };
                 println!("bind\t{}\t{}\t{}{note}", b.host, b.port, b.profile);
+            }
+            if !bindings.is_empty() {
+                eprintln!(
+                    "提示：同一端口同时有设备和绑定时以设备为准。端口名会随插拔变化，可用 com-forward device import-bindings 迁移为设备清单，再改用 USB 序列号或 by_id 匹配"
+                );
             }
         }
         Profiles::Show { name } => {
@@ -285,6 +535,7 @@ mod tests {
                 "stop",
                 "host",
                 "profile",
+                "device",
                 "session",
                 "config",
                 "console",
@@ -298,5 +549,64 @@ mod tests {
             ]
         );
         super::command().debug_assert();
+    }
+    #[test]
+    fn device_args() {
+        use super::*;
+        let cli = Cli::try_parse_from([
+            "com-forward",
+            "device",
+            "add",
+            "dut-a",
+            "--host",
+            "lab",
+            "--usb-serial",
+            "A50285BI",
+            "--profile",
+            "tplink-ash",
+            "--description",
+            "AX3000 样机 #1",
+            "--baud-rate",
+            "115200",
+            "--parity",
+            "even",
+        ])
+        .unwrap();
+        let Action::Device(Devices::Add(args)) = cli.command else {
+            panic!()
+        };
+        let mut d = device::Device {
+            name: args.name.clone(),
+            host: "lab".into(),
+            target: String::new(),
+            matcher: device::Match::default(),
+            profile: None,
+            serial: device::Serial::default(),
+            description: None,
+        };
+        args.apply(&mut d).unwrap();
+        assert_eq!(d.matcher.usb.unwrap().serial.as_deref(), Some("A50285BI"));
+        assert_eq!(
+            (d.profile.as_deref(), d.serial.baud_rate, d.serial.parity),
+            (
+                Some("tplink-ash"),
+                Some(115200),
+                Some(crate::session::Parity::Even)
+            )
+        );
+        // edit 不给匹配参数时保留原条件
+        let cli = Cli::try_parse_from([
+            "com-forward",
+            "device",
+            "edit",
+            "dut-a",
+            "--unset",
+            "profile",
+        ])
+        .unwrap();
+        let Action::Device(Devices::Edit { args, unset }) = cli.command else {
+            panic!()
+        };
+        assert!(args.matcher().is_none() && unset == [Unset::Profile]);
     }
 }

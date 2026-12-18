@@ -8,14 +8,14 @@
 
 ## 2. 设备选择
 
-平台层提供 `enumerate() -> Result<Vec<PortInfo>>` 与 `open(settings) -> Result<PortHandles>`。PortInfo 只输出规范 port 和可得描述。使用与 List 相同的枚举规则在 Open 当时重新确认名称，允许直接调用 serial_open。远端独立校验参数，禁止把任意路径交给串口库。设备拔出可能发生在检查和打开之间，最终以打开结果为准。
+平台层提供 `enumerate() -> Result<Vec<PortInfo>>` 与 `open(settings) -> Result<PortHandles>`。PortInfo 输出规范 port、可得描述和 [0005](0005-protocol.md) 定义的 USB 元数据、链接名与位置，供设备清单匹配（[0008](0008-management.md)）。使用与 List 相同的枚举规则在 Open 当时重新确认名称，允许直接调用 serial_open。远端独立校验参数，禁止把任意路径交给串口库。设备拔出可能发生在检查和打开之间，最终以打开结果为准。
 
 | 平台 | 枚举与准入 | 打开与独占 |
 | --- | --- | --- |
-| Linux x64 | 使用无 libudev 的 sysfs 枚举，先检查 `/sys/class/tty` 可读。只接受其返回的 `/dev/<单一设备名>`，拒绝空分量、控制字符、点路径、符号链接和非字符设备。描述可取 USB 产品名、厂商，缺失留空 | 使用 serialport 原生 TTYPort、raw 模式、TIOCEXCL 和非阻塞 flock。检查独占、应用设置和克隆结果。禁止设置共享打开 |
-| Windows x64 | 使用 serialport 的 SetupAPI 与注册表枚举，保留无 USB 信息的 COM 端口，拒绝其他设备命名空间。将 com4 归一为 COM4，保留 COM10 等多位编号。描述可来自 USB 产品，缺失返回空 | 规范名内部转为 `\\.\COMn`，使用 CreateFileW 读写、OPEN_EXISTING、共享模式 0、FILE_FLAG_OVERLAPPED。失败当场保存 GetLastError，成功后用 OwnedHandle 接管一次，再设置二进制 DCB 和超时 |
+| Linux x64 | 使用无 libudev 的 sysfs 枚举，先检查 `/sys/class/tty` 可读。只接受其返回的 `/dev/<单一设备名>`，拒绝空分量、控制字符、点路径、符号链接和非字符设备。描述可取 USB 产品名、厂商，缺失留空。USB 属性（vid、pid、序列号、厂商、产品、接口号、`总线-端口链` 位置）取自 sysfs，另扫描 `/dev/serial/by-id`、`by-path` 中指向该端口的链接名，目录不存在时为空，悬空链接跳过 | 使用 serialport 原生 TTYPort、raw 模式、TIOCEXCL 和非阻塞 flock。检查独占、应用设置和克隆结果。禁止设置共享打开 |
+| Windows x64 | 使用 serialport 的 SetupAPI 与注册表枚举，保留无 USB 信息的 COM 端口，拒绝其他设备命名空间。将 com4 归一为 COM4，保留 COM10 等多位编号。描述可来自 USB 产品，缺失返回空。USB 属性与位置路径来自 SetupAPI；产品名取自友好名，去掉 ` (COMn)` 后缀；含 `&` 的系统生成实例序号不作为序列号 | 规范名内部转为 `\\.\COMn`，使用 CreateFileW 读写、OPEN_EXISTING、共享模式 0、FILE_FLAG_OVERLAPPED。失败当场保存 GetLastError，成功后用 OwnedHandle 接管一次，再设置二进制 DCB 和超时 |
 
-- 枚举不探测性打开，按规范名去重，优先非空描述。读取枚举根目录或系统 API 失败必须报告，成功但无设备才返回空列表。描述超过协议上限按 RESOURCE_LIMIT 处理。端口名不得截短。测试 PTY 通过独立测试入口注入允许的 slave 名，生产二进制不接受替换枚举或超时的环境参数。
+- 枚举不探测性打开，按规范名去重，优先带 USB 信息的项。读取枚举根目录或系统 API 失败必须报告，成功但无设备才返回空列表。元数据超过协议上限或含 NUL 时该字段按未知处理。端口名不得截短。测试 PTY 通过独立测试入口注入允许的 slave 名，生产二进制不接受替换枚举或超时的环境参数。
 - 使用无流控、请求的 baud、数据位、校验和停止位。Windows 在一次 DCB 更新中关闭软件和硬件流控、启用 binary、禁用空字节丢弃及错误字符替换，正确设置校验开关。拒绝不可表达的组合（如 Windows 5 数据位加 2 停止位）。复读关键配置发现驱动改写时关闭并给出 SERIAL_FAILED。打开后不主动清空输入、不发送探测数据或人为切换 DTR/RTS，驱动自身打开行为需实机确认。
 - Linux 无 libudev 枚举选用支持 `serial-base` 的 serialport 4.9.0 及以上 4.x 版本，以 [4.10.1 源码](https://docs.rs/crate/serialport/4.10.1/source/src/posix/enumerate.rs) 为核对基线，锁定后回归。只对 `ttyS` 加十进制编号的候选项读取对应 sysfs 的 `type`，明确为 0（PORT_UNKNOWN）时滤除。属性缺失时保留符合其他条件的候选项，设备已消失则跳过。其他读取或解析失败报告具体路径。禁止用试开设备判断型号。
 - Windows 在 CreateFileW 失败处保留系统码，避免库层合并不存在和拒绝访问。Linux 的 serialport 将 EBUSY 和独占 flock 冲突映射到 NoDevice。按锁定版本的映射测试实际错误，禁止根据本地化文案猜测类型。

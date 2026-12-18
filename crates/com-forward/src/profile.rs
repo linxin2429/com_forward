@@ -571,6 +571,16 @@ pub fn remove(paths: &Paths, name: &str) -> Result<()> {
         .map(|b| format!("{} {}", b.host, b.port))
         .collect();
     ensure!(users.is_empty(), "profile 仍被绑定：{}", users.join("、"));
+    let devices: Vec<_> = crate::device::load(paths)?
+        .into_iter()
+        .filter(|d| d.profile.as_deref() == Some(name))
+        .map(|d| d.name)
+        .collect();
+    ensure!(
+        devices.is_empty(),
+        "profile 仍被设备使用：{}",
+        devices.join("、")
+    );
     fs::remove_file(paths.profiles().join(format!("{name}.json")))?;
     Ok(())
 }

@@ -153,10 +153,7 @@ fn exchange() {
         list.read(),
         Frame {
             id: 1,
-            message: Message::Ports(vec![PortInfo {
-                port: name.clone(),
-                description: String::new()
-            }])
+            message: Message::Ports(vec![PortInfo::named(name.clone(), "")])
         }
     );
     list.exit(0);
@@ -323,12 +320,7 @@ fn main() {
             .unwrap();
         let timeout = Duration::from_millis(args[3].parse().unwrap());
         std::process::exit(runtime::run(
-            move || {
-                Ok(vec![PortInfo {
-                    port: name,
-                    description: String::new(),
-                }])
-            },
+            move || Ok(vec![PortInfo::named(name, "")]),
             timeout,
         ));
     }

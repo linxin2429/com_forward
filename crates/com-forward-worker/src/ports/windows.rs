@@ -19,6 +19,11 @@ pub(super) fn candidate(port: &str) -> PortResult<Option<String>> {
     Ok(com_name(port))
 }
 
+/// Windows 没有 by-id、by-path 链接，位置取自 SetupAPI 的位置路径。
+pub(super) fn links() -> PortResult<Links> {
+    Ok(Links::new())
+}
+
 pub(crate) struct Port {
     device: Arc<OwnedHandle>,
     event: OwnedHandle,

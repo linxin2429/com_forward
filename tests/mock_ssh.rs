@@ -47,6 +47,54 @@ fn paced(parts: Vec<(u64, String)>) {
         }
     });
 }
+fn put(out: &mut Vec<u8>, s: &str) {
+    out.extend((s.len() as u16).to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+/// 协议 v2 的 Ports 正文。root/ports 存在时按行读取端口：
+/// `端口|vid|pid|序列号|接口|产品|by-id|by-path|位置`，vid 为空表示非 USB；否则用 defaults。
+fn ports(root: &Path, defaults: &[(&str, &str)]) -> Vec<u8> {
+    let lines: Vec<Vec<String>> = match fs::read_to_string(root.join("ports")) {
+        Ok(text) => text
+            .lines()
+            .map(|l| l.split('|').map(str::to_owned).collect())
+            .collect(),
+        Err(_) => defaults
+            .iter()
+            .map(|(port, product)| {
+                let mut f = vec![port.to_string(), String::new(), String::new(), String::new()];
+                f.extend([String::new(), product.to_string()]);
+                f
+            })
+            .collect(),
+    };
+    let mut out = (lines.len() as u16).to_be_bytes().to_vec();
+    for f in lines {
+        let get = |i: usize| f.get(i).cloned().unwrap_or_default();
+        put(&mut out, &get(0));
+        put(&mut out, &get(5));
+        if get(1).is_empty() {
+            out.push(0);
+        } else {
+            out.push(1);
+            out.extend(u16::from_str_radix(&get(1), 16).unwrap().to_be_bytes());
+            out.extend(u16::from_str_radix(&get(2), 16).unwrap().to_be_bytes());
+            put(&mut out, &get(3));
+            put(&mut out, "Mock");
+            put(&mut out, &get(5));
+            out.push(get(4).parse().unwrap_or(0xff));
+        }
+        for i in [6, 7] {
+            let links: Vec<String> = get(i).split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+            out.push(links.len() as u8);
+            for l in links {
+                put(&mut out, &l);
+            }
+        }
+        put(&mut out, &get(8));
+    }
+    out
+}
 fn later(ms: u64, text: String) {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(ms));
@@ -289,7 +337,7 @@ fn handshake(root: &Path, name: &str) {
         name,
         format!(".\\com-forward-worker-{}.exe", "01".repeat(32))
     );
-    let mut hello = b"CFW\0\n\r\x1a\xff\0\x01".to_vec();
+    let mut hello = b"CFW\0\n\r\x1a\xff\0\x02".to_vec();
     hello.extend([1; 32]);
     stdout().write_all(&hello).unwrap();
     stdout().flush().unwrap();
@@ -307,7 +355,7 @@ fn shell(root: &Path, name: &str, mode: &str) {
         let id = u32::from_be_bytes(frame[1..5].try_into().unwrap());
         match frame[0] {
             1 => {
-                send(0x81, id, b"\0\x01\0\x04COM4\0\0");
+                send(0x81, id, &ports(root, &[("COM4", "")]));
                 return;
             }
             2 => {
@@ -344,7 +392,7 @@ fn worker_plain(root: &Path, name: &str, failure: &str) {
     if failure == "exec" {
         exit(127)
     }
-    let mut hello = b"CFW\0\n\r\x1a\xff\0\x01".to_vec();
+    let mut hello = b"CFW\0\n\r\x1a\xff\0\x02".to_vec();
     hello.extend([1; 32]);
     if failure == "hello" {
         hello[0] = 0
@@ -367,7 +415,7 @@ fn worker_plain(root: &Path, name: &str, failure: &str) {
                 send(
                     0x81,
                     id,
-                    b"\0\x03\0\x04COM1\0\0\0\x04COM3\0\0\0\x04COM4\0\x03USB",
+                    &ports(root, &[("COM1", ""), ("COM3", ""), ("COM4", "USB")]),
                 );
                 return;
             }

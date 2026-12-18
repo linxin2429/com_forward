@@ -429,7 +429,8 @@ CLI 为 `com-forward status`，替代原 `status`、`session list` 和 MCP 的 `
 ### 6.2 存储、绑定与管理
 
 - 用户 profile 位于 `$XDG_CONFIG_HOME/com-forward/profiles/<name>.json`，绑定位于 profiles 目录之外的 `$XDG_CONFIG_HOME/com-forward/bindings.json`，避免与名为 `bindings` 的 profile 同路径，格式 `{"schema":1,"bindings":[{"host":"lab","target":"<目标标识>","port":"/dev/ttyUSB0","profile":"tplink-ash"}]}`。target 为 §5.2 的目标标识，绑定时记录；主机被删除或改为另一台设备后 target 不再一致，绑定按失效处理，list 显示 `profile:null` 与 `binding_stale:true`，需重新 bind。目录 0700、文件 0600，沿用 `config::check`。hosts.json 拒绝未知字段，因此绑定单独存放，不改其 schema。单个 profile 不超过 256 KiB，至多 64 个。每次调用在阻塞线程读取所需文件，修改立即生效。
-- CLI：`com-forward profile list|show <name>|check <file>|add <file> [--replace]|remove <name>|bind <host> <port> <name>|unbind <host> <port>`。写入在 `config.lock` 下用临时文件和原子替换完成。删除仍有绑定的 profile 时拒绝。
+- CLI：`com-forward profile list|show <name>|check <file>|add <file> [--replace]|remove <name>|bind <host> <port> <name>|unbind <host> <port>`。写入在 `config.lock` 下用临时文件和原子替换完成。删除仍有绑定或仍被设备使用的 profile 时拒绝。
+- 端口绑定按端口名记录，端口名漂移后会绑错设备。[设备清单](0008-management.md#设备清单) 按 USB 序列号等稳定标识记录 profile，同一端口同时有设备和绑定时以设备为准。
 - MCP 不提供写入 profile 的工具。快照命令集由人登记，Agent 只能选择，保证同一设备每次快照用相同命令。结果带 `profile_digest`（规范化 JSON 的 SHA-256 前 16 位）。
 
 ### 6.3 对现有工具的增量

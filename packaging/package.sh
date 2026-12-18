@@ -32,7 +32,7 @@ fi
 cat > "$root/manifest.json" <<EOF
 {
   "version": "$version",
-  "protocol": 1,
+  "protocol": 2,
   "workers": {
     "linux-x64": "$(sha256sum "$linux" | cut -d ' ' -f1)",
     "windows-x64": "$(sha256sum "$windows" | cut -d ' ' -f1)"

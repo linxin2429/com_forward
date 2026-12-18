@@ -1493,3 +1493,298 @@ async fn observe_without_session() {
     })
     .await
 }
+
+fn plug(f: &Fixture, lines: &[&str]) {
+    fs::write(f.dir.path().join("ports"), lines.join("\n")).unwrap();
+}
+fn register(f: &Fixture, name: &str, m: Value, extra: Value) -> Vec<String> {
+    let mut v = json!({"name":name,"host":"dev","target":"","match":m});
+    for (k, x) in extra.as_object().unwrap() {
+        v[k] = x.clone()
+    }
+    crate::device::add(&f.api.0.paths, serde_json::from_value(v).unwrap())
+        .unwrap()
+        .1
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_inventory() {
+    within(async {
+        let f = Fixture::new();
+        f.profile(ash());
+        let mut other = ash();
+        other["name"] = json!("ash2");
+        f.profile(other);
+        // REQ-03：两块相同 VID/PID 的板子按序列号登记，另有一个非 USB 端口
+        plug(
+            &f,
+            &[
+                "COM5|0403|6001|A1|0|FT232R|||1-1",
+                "COM6|0403|6001|A2|0|FT232R|||1-2",
+                "COM1",
+            ],
+        );
+        let w = register(
+            &f,
+            "dut-a",
+            json!({"usb":{"serial":"A1"}}),
+            json!({"profile":"ash","serial":{"baud_rate":9600},"description":"AX3000 样机 #1"}),
+        );
+        assert!(w.is_empty(), "{w:?}");
+        register(
+            &f,
+            "dut-b",
+            json!({"usb":{"vid":"0403","serial":"A2"}}),
+            json!({"serial":{"baud_rate":9600}}),
+        );
+        let w = register(
+            &f,
+            "dut-any",
+            json!({"usb":{"vid":"0403","pid":"6001"}}),
+            json!({}),
+        );
+        assert!(w[0].contains("CH340"), "{w:?}");
+        let w = register(&f, "dut-x", json!({"usb":{"serial":"ZZ"}}), json!({}));
+        assert!(w.is_empty());
+        let w = register(&f, "dut-port", json!({"port":"com1"}), json!({}));
+        assert!(w[0].contains("端口名"), "{w:?}");
+        assert_eq!(
+            crate::device::get(&f.api.0.paths, "dut-port")
+                .unwrap()
+                .matcher
+                .port
+                .as_deref(),
+            Some("COM1")
+        );
+        // 按设备打开：设备默认参数生效，显式参数优先；结果给出设备和实际端口
+        let a = f
+            .api
+            .dispatch("open", json!({"device":"dut-a","log_mode":"off"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                a["device"].clone(),
+                a["port"].clone(),
+                a["host"].clone(),
+                a["profile"].clone()
+            ),
+            (json!("dut-a"), json!("COM5"), json!("dev"), json!("ash")),
+            "{a}"
+        );
+        let sa = f.api.0.get(a["session_id"].as_str().unwrap()).unwrap();
+        assert_eq!(sa.settings.baud, 9600);
+        let b = f
+            .api
+            .dispatch(
+                "open",
+                json!({"device":"dut-b","baud_rate":57600,"log_mode":"off"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(b["port"], "COM6");
+        assert_eq!(
+            f.api
+                .0
+                .get(b["session_id"].as_str().unwrap())
+                .unwrap()
+                .settings
+                .baud,
+            57600
+        );
+        let overview = f.api.dispatch("status", json!({})).await.unwrap();
+        assert_eq!(
+            status_of(&overview, a["session_id"].as_str().unwrap())["device"],
+            "dut-a"
+        );
+        assert_eq!(
+            overview["devices"][0],
+            json!({"name":"dut-a","host":"dev","description":"AX3000 样机 #1","profile":"ash"}),
+            "{overview}"
+        );
+        // attach 按设备找到已有会话
+        let again = f
+            .api
+            .dispatch("open", json!({"device":"dut-a","attach":true}))
+            .await
+            .unwrap();
+        assert_eq!(
+            (
+                again["session_id"].clone(),
+                again["attached"].clone(),
+                again["port"].clone()
+            ),
+            (a["session_id"].clone(), json!(true), json!("COM5"))
+        );
+        for s in [&a, &b] {
+            f.api
+                .dispatch("close", json!({"session_id":s["session_id"]}))
+                .await
+                .unwrap();
+        }
+        // 交换插口后仍解析到原来的板子
+        plug(
+            &f,
+            &[
+                "COM5|0403|6001|A2|0|FT232R|||1-1",
+                "COM6|0403|6001|A1|0|FT232R|||1-2",
+                "COM1",
+            ],
+        );
+        let a = f
+            .api
+            .dispatch("open", json!({"device":"dut-a","log_mode":"off"}))
+            .await
+            .unwrap();
+        assert_eq!(a["port"], "COM6");
+        // list：端口带元数据并标出设备；同一端口的设备 profile 优先于绑定
+        crate::profile::bind(&f.api.0.paths, "dev", "COM5", "ash2").unwrap();
+        crate::device::edit(&f.api.0.paths, "dut-b", |d| {
+            d.profile = Some("ash".into());
+            Ok(())
+        })
+        .unwrap();
+        let list = f.api.dispatch("list", json!({"host":"dev"})).await.unwrap();
+        let com5 = list["ports"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["port"] == "COM5")
+            .unwrap();
+        assert_eq!(
+            (
+                com5["device"].clone(),
+                com5["devices"].clone(),
+                com5["profile"].clone()
+            ),
+            (Value::Null, json!(["dut-any", "dut-b"]), json!("ash2")),
+            "多个设备匹配时不采用：{com5}"
+        );
+        let e = f
+            .api
+            .dispatch("open", json!({"device":"dut-any"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.code, e.details["candidates"].as_array().unwrap().len()),
+            ("DEVICE_AMBIGUOUS", 2)
+        );
+        crate::device::remove(&f.api.0.paths, "dut-any").unwrap();
+        let list = f.api.dispatch("list", json!({"host":"dev"})).await.unwrap();
+        let ports = list["ports"].as_array().unwrap();
+        let com5 = ports.iter().find(|p| p["port"] == "COM5").unwrap();
+        assert_eq!(
+            (
+                com5["device"].clone(),
+                com5["profile"].clone(),
+                com5["usb"]["vid"].clone(),
+                com5["usb"]["serial"].clone(),
+                com5["location"].clone()
+            ),
+            (
+                json!("dut-b"),
+                json!("ash"),
+                json!("0403"),
+                json!("A2"),
+                json!("1-1")
+            ),
+            "{com5}"
+        );
+        assert_eq!(com5["usb"]["interface"], 0);
+        let com1 = ports.iter().find(|p| p["port"] == "COM1").unwrap();
+        assert_eq!(com1["device"], "dut-port");
+        assert!(com1.get("usb").is_none());
+        // 按主机和端口打开属于设备的端口：同样以设备为准
+        let p = f
+            .api
+            .dispatch("open", json!({"host":"dev","port":"COM5","log_mode":"off"}))
+            .await
+            .unwrap();
+        assert_eq!(p["profile"], "ash", "{p}");
+        let overview = f.api.dispatch("status", json!({})).await.unwrap();
+        assert_eq!(
+            status_of(&overview, p["session_id"].as_str().unwrap())["device"],
+            "dut-b"
+        );
+        // 没有匹配：DEVICE_NOT_FOUND，候选带元数据，不打开任何端口
+        let before = f.api.0.sessions().len();
+        let e = f
+            .api
+            .dispatch("open", json!({"device":"dut-x"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "DEVICE_NOT_FOUND");
+        let candidates = e.details["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 3);
+        assert_eq!(candidates[1]["usb"]["pid"], "6001", "{e:?}");
+        assert_eq!(f.api.0.sessions().len(), before);
+        // 参数：device 与 host、port 互斥；未登记的设备
+        let e = f
+            .api
+            .dispatch("open", json!({"device":"dut-a","host":"dev"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.code, e.details["field"].clone()),
+            ("INVALID_ARGUMENT", json!("device"))
+        );
+        let e = f
+            .api
+            .dispatch("open", json!({"port":"COM4"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.details["field"], "host");
+        let e = f
+            .api
+            .dispatch("open", json!({"device":"nope"}))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "DEVICE_UNKNOWN");
+        // 主机改登记到另一台机器：设备显示 stale，open 被拒绝，不连接主机
+        let file = f.api.0.paths.config.join("hosts.json");
+        let mut hosts: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        hosts["hosts"]["dev"]["address"] = json!("192.0.2.9");
+        fs::write(&file, hosts.to_string()).unwrap();
+        let execs = f.events("exec");
+        let e = f
+            .api
+            .dispatch("open", json!({"device":"dut-a"}))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (e.code, e.details["stale"].clone()),
+            ("DEVICE_UNKNOWN", json!(true))
+        );
+        assert_eq!(f.events("exec"), execs);
+        let overview = f.api.dispatch("status", json!({})).await.unwrap();
+        assert!(
+            overview["devices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|d| d["stale"] == true),
+            "{overview}"
+        );
+        // edit 重新记录目标标识后恢复
+        crate::device::edit(&f.api.0.paths, "dut-a", |_| Ok(())).unwrap();
+        let overview = f.api.dispatch("status", json!({})).await.unwrap();
+        assert!(overview["devices"][0].get("stale").is_none());
+        // import-bindings：为绑定生成按端口名匹配的设备，再次运行时跳过
+        let out = crate::device::import_bindings(&f.api.0.paths).unwrap();
+        assert!(out[0].starts_with("已导入\tdev-COM5"), "{out:?}");
+        let d = crate::device::get(&f.api.0.paths, "dev-COM5").unwrap();
+        assert_eq!(
+            (d.matcher.port.as_deref(), d.profile.as_deref()),
+            (Some("COM5"), Some("ash2"))
+        );
+        assert!(crate::device::import_bindings(&f.api.0.paths).unwrap()[0].starts_with("跳过"));
+        assert!(
+            crate::profile::remove(&f.api.0.paths, "ash")
+                .unwrap_err()
+                .to_string()
+                .contains("dut-a")
+        );
+        f.api.0.shutdown().await.unwrap();
+    })
+    .await
+}

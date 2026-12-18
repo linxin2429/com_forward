@@ -604,7 +604,7 @@ mod tests {
             fs::write(path, b"synthetic").unwrap();
         }
         let digest = hex::encode(Sha256::digest(b"synthetic"));
-        fs::write(source.join("manifest.json"),json!({"version":VERSION,"protocol":1,"workers":{"linux-x64":digest,"windows-x64":digest}}).to_string()).unwrap();
+        fs::write(source.join("manifest.json"),json!({"version":VERSION,"protocol":com_forward_protocol::VERSION,"workers":{"linux-x64":digest,"windows-x64":digest}}).to_string()).unwrap();
         let release = stage(&paths, &source).unwrap();
         assert_eq!(verify(&release).unwrap().len(), 2);
         switch(&paths, &release).unwrap();

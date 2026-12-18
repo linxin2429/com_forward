@@ -8,7 +8,7 @@ import tempfile
 
 def verify(root):
     manifest = json.loads((root / "manifest.json").read_text())
-    if manifest["protocol"] != 1 or set(manifest["workers"]) != {"windows-x64", "linux-x64"}:
+    if manifest["protocol"] != 2 or set(manifest["workers"]) != {"windows-x64", "linux-x64"}:
         raise ValueError("manifest")
     for platform, digest in manifest["workers"].items():
         name = "com-forward-worker" + (".exe" if platform == "windows-x64" else "")
@@ -19,7 +19,7 @@ def verify(root):
         if platform == "linux-x64":
             worker.chmod(0o700)
             result = subprocess.run([worker], input=b"", capture_output=True, timeout=5)
-            if result.stdout != b"CFW\0\n\r\x1a\xff\0\x01" + bytes.fromhex(digest):
+            if result.stdout != b"CFW\0\n\r\x1a\xff\0\x02" + bytes.fromhex(digest):
                 raise ValueError("Hello")
     with tempfile.TemporaryDirectory() as home:
         config = Path(home) / ".config/com-forward"

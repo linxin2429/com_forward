@@ -1,5 +1,6 @@
 use crate::{
-    Code, Fault, Message, PortInfo, Settings, WireError, WireResult, message::check_string,
+    Code, Fault, MAX_LINKS, Message, PortInfo, Settings, Usb, WireError, WireResult,
+    message::check_string,
 };
 
 pub const MAX_FRAME: usize = 1 << 20;
@@ -52,6 +53,22 @@ impl Frame {
                 for p in ports {
                     put_str(&mut bytes, &p.port, 1, 255)?;
                     put_str(&mut bytes, &p.description, 0, 1024)?;
+                    bytes.push(u8::from(p.usb.is_some()));
+                    if let Some(u) = &p.usb {
+                        bytes.extend(u.vid.to_be_bytes());
+                        bytes.extend(u.pid.to_be_bytes());
+                        for s in [&u.serial, &u.manufacturer, &u.product] {
+                            put_str(&mut bytes, s, 0, 255)?;
+                        }
+                        bytes.push(u.interface.unwrap_or(0xff));
+                    }
+                    for links in [&p.by_id, &p.by_path] {
+                        bytes.push(links.len() as u8);
+                        for l in links {
+                            put_str(&mut bytes, l, 1, 255)?;
+                        }
+                    }
+                    put_str(&mut bytes, &p.location, 0, 255)?;
                 }
                 0x81
             }
@@ -107,9 +124,38 @@ impl Frame {
                 let count = u16::from_be_bytes(r.take()?);
                 let mut ports = Vec::new();
                 for _ in 0..count {
+                    let port = r.string(1, 255)?;
+                    let description = r.string(0, 1024)?;
+                    let usb = match r.byte()? {
+                        0 => None,
+                        1 => Some(Usb {
+                            vid: u16::from_be_bytes(r.take()?),
+                            pid: u16::from_be_bytes(r.take()?),
+                            serial: r.string(0, 255)?,
+                            manufacturer: r.string(0, 255)?,
+                            product: r.string(0, 255)?,
+                            interface: Some(r.byte()?).filter(|n| *n != 0xff),
+                        }),
+                        _ => return Err(WireError("invalid port flags")),
+                    };
+                    let mut links = [vec![], vec![]];
+                    for list in &mut links {
+                        let n = r.byte()? as usize;
+                        if n > MAX_LINKS {
+                            return Err(WireError("too many port links"));
+                        }
+                        for _ in 0..n {
+                            list.push(r.string(1, 255)?);
+                        }
+                    }
+                    let [by_id, by_path] = links;
                     ports.push(PortInfo {
-                        port: r.string(1, 255)?,
-                        description: r.string(0, 1024)?,
+                        port,
+                        description,
+                        usb,
+                        by_id,
+                        by_path,
+                        location: r.string(0, 255)?,
                     });
                 }
                 Message::Ports(ports)

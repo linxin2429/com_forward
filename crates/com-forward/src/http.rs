@@ -227,10 +227,15 @@ async fn console_tx(
 }
 /// 不带 session_id 的 status：服务、主机、profile 与会话总览，不接触设备，也不续期会话。
 async fn overview(r: &Registry) -> Result<Value> {
-    let hosts: Vec<_> = r
-        .paths
-        .hosts()
+    let catalog = r.paths.hosts().await?;
+    // 设备清单只读文件，不触发 SSH 枚举
+    let devices: Vec<_> = r
+        .devices()
         .await?
+        .iter()
+        .map(|d| d.summary(&catalog))
+        .collect();
+    let hosts: Vec<_> = catalog
         .into_iter()
         .map(|(host, h)| json!({"host":host,"platform":h.platform}))
         .collect();
@@ -242,7 +247,7 @@ async fn overview(r: &Registry) -> Result<Value> {
     Ok(json!({
         "version":env!("CARGO_PKG_VERSION"),"started_at":r.started,
         "log_quota_bytes":quota,"log_used_bytes":used,
-        "hosts":hosts,"profiles":profiles,"sessions":r.sessions()
+        "hosts":hosts,"devices":devices,"profiles":profiles,"sessions":r.sessions()
     }))
 }
 fn stopping() -> Error {

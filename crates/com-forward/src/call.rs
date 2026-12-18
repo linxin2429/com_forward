@@ -509,6 +509,17 @@ pub fn invoke(e: &Endpoint, tool: &str, args: Value) -> Outcome {
         code: success_code(tool, &value),
     }
 }
+/// 本机服务的调用端点。
+pub fn local(paths: &Paths) -> anyhow::Result<Endpoint> {
+    // 先确认监听者是本用户的服务，再发送 token
+    install::owner(paths)?;
+    Ok(Endpoint {
+        addr: http::ADDRESS.parse()?,
+        host: http::ADDRESS.into(),
+        token: paths.token()?,
+        version: VERSION.into(),
+    })
+}
 /// 运行一个工具命令，返回进程退出码。
 pub fn run(paths: anyhow::Result<Paths>, tool: &str, m: &ArgMatches) -> i32 {
     let args = match arguments(tool, m, &mut std::io::stdin()) {
@@ -518,17 +529,7 @@ pub fn run(paths: anyhow::Result<Paths>, tool: &str, m: &ArgMatches) -> i32 {
             return 2;
         }
     };
-    let endpoint = paths.and_then(|paths| {
-        // 先确认监听者是本用户的服务，再发送 token
-        install::owner(&paths)?;
-        Ok(Endpoint {
-            addr: http::ADDRESS.parse()?,
-            host: http::ADDRESS.into(),
-            token: paths.token()?,
-            version: VERSION.into(),
-        })
-    });
-    let outcome = match endpoint {
+    let outcome = match paths.and_then(|paths| local(&paths)) {
         Ok(e) => invoke(&e, tool, args),
         Err(err) => unreachable(format!(
             "无法连接服务：{err:#}。可运行 com-forward install 或检查 systemctl --user status com-forward.service；在沙箱中可改用 MCP 工具"

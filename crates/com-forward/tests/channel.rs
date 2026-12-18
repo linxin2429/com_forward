@@ -55,7 +55,7 @@ async fn malformed_pipe() {
 async fn hello_prefix() {
     let hello = Hello([1; 32]);
     let bytes = hello.encode();
-    assert_eq!(&bytes[..10], b"CFW\0\n\r\x1a\xff\0\x01");
+    assert_eq!(&bytes[..10], b"CFW\0\n\r\x1a\xff\0\x02");
     HelloReader::default()
         .verify(&mut bytes.as_slice(), &hello)
         .await
