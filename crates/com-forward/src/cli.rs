@@ -23,7 +23,7 @@ struct Cli {
 enum Action {
     /// 安装或升级本机用户服务（systemd --user），在解压后的发布包目录中运行
     #[command(
-        after_help = "示例:\n  ./com-forward-0.2.0-linux-x64/com-forward install\n\n\
+        after_help = "示例:\n  ./com-forward-0.3.0-linux-x64/com-forward install\n\n\
 升级会停止服务并结束现有串口会话。保留已有配置、信任、Token 和日志，成功后删除本机旧版本的发布目录。"
     )]
     Install {

@@ -1,6 +1,6 @@
 {
   "name": "com-forward",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "通过本机 com-forward 服务访问已登记主机的串口。",
   "hooks": "./hooks/codex.json",
   "skills": "./skills/",
